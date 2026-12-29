@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Api, ApiError, Engine, fresh, compareVersion, sortMachines, createPayload, groupRegions,
-  flattenImages, regionalGpuOptions, availableDrivers, instanceDisplay, cloneSourceConfig, cloneDefaults, clonePayload, cloneDataReady, applyCloneFilters,
+  flattenImages, regionalGpuOptions, formatPriceRange, extractGpuPriceTiers, availableDrivers, instanceDisplay, cloneSourceConfig, cloneDefaults, clonePayload, cloneDataReady, applyCloneFilters,
   isGpuRunning, hasEnoughGpu, parseRetryAfter, isRateLimit, pushLog, serverChanUrl, validateNew } = require('../autodl-helper.user.js');
 const copy = x => JSON.parse(JSON.stringify(x));
 const GB = 1024 ** 3;
@@ -226,22 +226,61 @@ test('创建请求使用当前网页 base_image_uuid、按量计费、扩容字�
   assert.equal(createPayload(t, machine()).instance_info.private_image_uuid, 'mine');
   assert.equal(createPayload(t, machine()).instance_info.base_image_uuid, '');
 });
-test('实时地区分组和基础镜像树展开', () => {
-  assert.deepEqual(groupRegions([{ region_sign: 'w1', data_center: 'west', region_name: '西北', visible: 'all', used_for: 'all' },
-    { region_sign: 'w2', data_center: 'west', region_name: '西北', visible: 'all', used_for: 'all' },
-    { region_sign: 'vip', data_center: 'private', visible: 'enterprise', used_for: 'all' }])[0].signs, ['w1', 'w2']);
+test('实时地区分组保持接口原始顺序，基础镜像树展开', () => {
+  assert.deepEqual(groupRegions([{ region_sign: 'w1', data_center: 'west', region_name: '西北B区', visible: 'all', used_for: 'all' },
+    { region_sign: 'w2', data_center: 'west', region_name: '西北B区', visible: 'all', used_for: 'all' },
+    { region_sign: 'b2', data_center: 'bj-b', region_name: '北京B区', visible: 'all', used_for: 'all' },
+    { region_sign: 'b1', data_center: 'bj-a', region_name: '北京A区', visible: 'all', used_for: 'all' },
+    { region_sign: 'vip', data_center: 'private', visible: 'enterprise', used_for: 'all' }]).map(r => [r.name, r.signs]),
+    [['西北B区', ['w1', 'w2']], ['北京B区', ['b2']], ['北京A区', ['b1']]]);
   assert.equal(flattenImages([{ label_name: 'PyTorch', children: [{ label_name: '2.5', children: [
     { label_name: { uuid: 'image', v: '12.4', cpu_arch: 'x86', chip_corp: 'nvidia' } } ] }] }])[0].name, 'PyTorch / 2.5 / 12.4');
 });
+test('按会员等级提取按量 GPU 价位档位并支持分型号按价筛选', () => {
+  const rows = [
+    { gpu_name: 'vGPU-32GB', payg: true, payg_price: 1660, machine_sku_info: [{ type: 'payg', current_price: 1660, level_config: [{ level_name: 'normal_user', discounted_price: 1660 }, { level_name: 'member_user', discounted_price: 1577 }] }] },
+    { gpu_name: 'RTX 4090', payg: true, payg_price: 1980, machine_sku_info: [{ type: 'payg', current_price: 1980, level_config: [{ level_name: 'member_user', discounted_price: 1881 }] }] },
+    { gpu_name: 'RTX 4090', payg: true, payg_price: 2190, machine_sku_info: [{ type: 'payg', current_price: 2190, level_config: [{ level_name: 'member_user', discounted_price: 2080 }] }] },
+    { gpu_name: 'RTX 3090', payg: true, payg_price: 1560 },
+    { gpu_name: 'RTX 3080', payg: false, payg_price: 1140 },
+    { gpu_name: 'H800', payg: true, payg_price: 10500, machine_sku_info: [{ type: 'payg', current_price: 10500, level_config: [{ level_name: 'member_user', discounted_price: 9975 }] }] },
+    { gpu_name: 'L20', payg: true, payg_price: 0, machine_sku_info: [{ type: 'payg', current_price: 0, level_config: [{ level_name: 'member_user', discounted_price: 0 }] }] }
+  ];
+  assert.deepEqual(extractGpuPriceTiers(rows, 'member_user'), {
+    'vGPU-32GB': [158],
+    'RTX 4090': [188, 208],
+    'RTX 3090': [156],
+    'H800': [998]
+  });
+  assert.deepEqual(extractGpuPriceTiers(rows, 'normal_user'), {
+    'vGPU-32GB': [166],
+    'RTX 4090': [198, 219],
+    'RTX 3090': [156],
+    'H800': [1050]
+  });
+  assert.equal(formatPriceRange([188, 208]), '¥1.88–2.08/时');
+  assert.equal(formatPriceRange([998]), '¥9.98/时');
+  const cheap4090 = machine({ machine_id: 'cheap', gpu_name: 'RTX 4090', payg_price: 1980, machine_sku_info: [{ type: 'payg', current_price: 1980, level_config: [{ level_name: 'member_user', discounted_price: 1882 }] }] });
+  const dear4090 = machine({ machine_id: 'dear', gpu_name: 'RTX 4090', payg_price: 2190, machine_sku_info: [{ type: 'payg', current_price: 2190, level_config: [{ level_name: 'member_user', discounted_price: 2080 }] }] });
+  const noPrice4090 = machine({ machine_id: 'noprice', gpu_name: 'RTX 4090' });
+  const otherGpu = machine({ machine_id: 'other', gpu_name: 'RTX 4090D' });
+  const filtered = { ...config(), memberLevel: 'member_user', gpuPrices: { 'RTX 4090': [188] } };
+  assert.deepEqual(sortMachines([cheap4090, dear4090, noPrice4090, otherGpu], filtered).map(m => m.machine_id), ['other', 'cheap']);
+  assert.deepEqual(sortMachines([cheap4090, dear4090, noPrice4090, otherGpu], { ...config(), memberLevel: 'member_user', gpuPrices: {} }).map(m => m.machine_id), ['other', 'cheap', 'dear', 'noprice']);
+  const cloneBase = cloneSourceConfig(sourceRow(), sourceSnapshot(), [{ data_center: 'west', region_name: '西北', region_sign: 'west', visible: 'all', used_for: 'all' }]);
+  const applied = applyCloneFilters(cloneBase, { gpus: ['RTX 4090'], gpuCount: 1, minExpandGb: 0, expandGb: 0, driver: { mode: 'any', value: '' }, memberLevel: 'member_user', gpuPrices: { 'RTX 4090': [188] } });
+  assert.deepEqual(applied.gpuPrices, { 'RTX 4090': [188] });
+  assert.equal(applied.memberLevel, 'member_user');
+});
 test('地区 GPU 仅展示当地型号，保留零空闲型号并合并架构信息', () => {
-  const catalog = ['RTX 4090', 'RTX 4090D', 'RTX 5090', 'CPU'].map(gpu_name => ({
+  const catalog = ['vGPU-32GB', 'RTX 4090D', 'H800', 'H20-NVLink', 'RTX 4090', 'RTX 3090', 'RTX 5090', 'CPU'].map(gpu_name => ({
     gpu_name, chip_corp: gpu_name === 'CPU' ? 'cpu' : 'nvidia', cpu_arch: 'x86'
   }));
-  const result = regionalGpuOptions([{ 'RTX 4090': { idle: 0 } }, { 'RTX 4090D': { idle: 2 } },
-    { 'RTX 4090': { idle: 1 }, CPU: {} }], catalog);
-  assert.deepEqual(result.map(g => g.id), ['RTX 4090', 'RTX 4090D']);
-  assert.equal(result[0].cpu_arch, 'x86');
-  assert.equal(result[0].chip_corp, 'nvidia');
+  const result = regionalGpuOptions([{ 'RTX 4090': { idle: 0 }, 'vGPU-32GB': { idle: 1 } }, { 'RTX 4090D': { idle: 2 }, H800: { idle: 0 } },
+    { 'H20-NVLink': { idle: 1 }, 'RTX 3090': { idle: 1 }, 'RTX 4090': { idle: 1 }, CPU: {} }], catalog);
+  assert.deepEqual(result.map(g => g.id), ['H20-NVLink', 'H800', 'RTX 3090', 'RTX 4090', 'RTX 4090D', 'vGPU-32GB']);
+  assert.equal(result.find(g => g.id === 'RTX 4090').cpu_arch, 'x86');
+  assert.equal(result.find(g => g.id === 'RTX 4090').chip_corp, 'nvidia');
   assert.deepEqual(regionalGpuOptions([], catalog), []);
   assert.throws(() => regionalGpuOptions({}, catalog));
 });

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AutoDL 抢卡助手
 // @namespace    autodl-card-helper
-// @version      0.3.9
+// @version      0.3.10
 // @homepageURL  https://github.com/hysltway/autodl-card-helper
 // @supportURL   https://github.com/hysltway/autodl-card-helper/issues
 // @updateURL    https://raw.githubusercontent.com/hysltway/autodl-card-helper/main/autodl-helper.user.js
@@ -58,6 +58,8 @@
     }
     return 0;
   }
+  const compareLabel = (a, b) => String(a).localeCompare(String(b), 'zh-CN', { numeric: true, sensitivity: 'base' });
+  const sortByName = list => [...list].sort((a, b) => compareLabel(a.name, b.name) || compareLabel(a.id, b.id));
   function groupRegions(rows) {
     const groups = new Map();
     for (const r of rows) {
@@ -79,12 +81,42 @@
     }
     return out;
   }
+  const priceCents = raw => Math.round(raw / 10);
+  const formatPriceCents = c => `¥${(c / 100).toFixed(2)}/时`;
+  function formatPriceRange(tiers) {
+    if (!Array.isArray(tiers) || !tiers.length) return '';
+    return tiers.length === 1
+      ? formatPriceCents(tiers[0])
+      : `¥${(tiers[0] / 100).toFixed(2)}–${(tiers.at(-1) / 100).toFixed(2)}/时`;
+  }
+  function machinePaygPrice(m, memberLevel = 'normal_user') {
+    if (!m || m.payg === false) return null;
+    const sku = (m.machine_sku_info || []).find(s => s.type === 'payg');
+    const levelPrice = sku?.level_config?.find(l => l.level_name === memberLevel)?.discounted_price;
+    return [levelPrice, sku?.current_price, m.payg_price].map(Number).find(v => Number.isFinite(v) && v > 0) || null;
+  }
+  function extractGpuPriceTiers(rows, memberLevel = 'normal_user') {
+    const tiers = new Map();
+    for (const m of rows || []) {
+      const raw = machinePaygPrice(m, memberLevel);
+      if (!raw || !m.gpu_name) continue;
+      if (!tiers.has(m.gpu_name)) tiers.set(m.gpu_name, new Set());
+      tiers.get(m.gpu_name).add(priceCents(raw));
+    }
+    return Object.fromEntries([...tiers.entries()].map(([name, set]) => [name, [...set].sort((a, b) => a - b)]));
+  }
+  function formatGpuTarget(gpus, gpuPrices) {
+    return gpus.map(name => {
+      const cents = gpuPrices?.[name];
+      return Array.isArray(cents) && cents.length ? `${name}(${cents.map(formatPriceCents).join('/')})` : name;
+    }).join(' → ');
+  }
   function regionalGpuOptions(rows, catalog) {
     if (!Array.isArray(rows) || !Array.isArray(catalog)) throw new Error('地区 GPU 列表结构发生变化');
     // 保留暂时没有空闲卡的型号，仍可用它建立持续监控任务。
     const names = new Set(rows.flatMap(row => Object.keys(row)));
-    return catalog.filter(g => names.has(g.gpu_name) && g.chip_corp !== 'cpu')
-      .map(g => ({ ...g, id: g.gpu_name, name: g.gpu_name }));
+    return sortByName(catalog.filter(g => names.has(g.gpu_name) && g.chip_corp !== 'cpu')
+      .map(g => ({ ...g, id: g.gpu_name, name: g.gpu_name })));
   }
   function availableDrivers(rows) {
     return [...new Set(rows.map(r => String(r.driver_version || '').trim()).filter(v => compareVersion(v, '0') !== null))]
@@ -97,6 +129,11 @@
   }
   function matchesMachine(m, c) {
     if (!c.gpus.includes(m.gpu_name) || Number(m.gpu_idle_num) < c.gpuCount) return false;
+    const allowedPrices = c.gpuPrices?.[m.gpu_name];
+    if (Array.isArray(allowedPrices) && allowedPrices.length) {
+      const raw = machinePaygPrice(m, c.memberLevel || 'normal_user');
+      if (!raw || !allowedPrices.includes(priceCents(raw))) return false;
+    }
     const minMemoryGb = c.minMemoryGb || 0;
     if (minMemoryGb > 0) {
       const perGpuBytes = Number(m.mem_per_gpu);
@@ -175,6 +212,8 @@
     if (!filters) return sourceConfig; // 兼容已保存的旧版克隆任务。
     const c = { ...sourceConfig, gpus: [...filters.gpus], gpuCount: filters.gpuCount,
       driver: { ...filters.driver }, minExpandGb: filters.minExpandGb, minMemoryGb: filters.minMemoryGb || 0,
+      gpuPrices: filters.gpuPrices ? clone(filters.gpuPrices) : {},
+      memberLevel: filters.memberLevel || 'normal_user',
       expandGb: Math.max(sourceConfig.expandGb, filters.expandGb) };
     validateNew({ ...c, image: { uuid: 'source-instance' } });
     return c; // 地区、镜像及源盘容量始终由源实例决定。
@@ -265,26 +304,26 @@
         throw new ApiError(`网络中断${detail}，等待下一轮核对`, 'NetworkError', true, { path: shortPath });
       } finally { clearTimeout(timer); }
     }
-    async pages(path, body, account) {
+    async pages(path, body, account, pageSize = 90) {
       const shortPath = path.split('?')[0];
       let page = 1, result = [];
       while (true) {
-        const data = await this.call(path, { ...body, page_index: page, page_size: 90 }, account);
+        const data = await this.call(path, { ...body, page_index: page, page_size: pageSize }, account);
         if (!data || !Array.isArray(data.list)) throw new ApiError('列表接口结构发生变化，等待适配', 'SchemaChanged', false, { path: shortPath });
         result.push(...data.list);
-        const size = Number(data.page_size) || 90;
+        const size = Number(data.page_size) || pageSize;
         if (data.list.length === 0 || (data.result_total != null ? result.length >= Number(data.result_total) : data.list.length < size)) return result;
         page++;
         if (page > 1000) throw new ApiError('列表分页异常，任务保留', 'SchemaChanged', false, { path: shortPath });
       }
     }
     instances(account) { return this.pages('/api/v1/instance', { status: [], charge_type: [], name: '', sub_name: '' }, account); }
-    machines(c, account, includeBusy = false) { return this.pages('/api/v1/user/machine/list', {
+    machines(c, account, includeBusy = false, pageSize = 90) { return this.pages('/api/v1/user/machine/list', {
       charge_type: 'payg', gpu_type_name: c.gpus, gpu_idle_num: includeBusy ? 0 : c.gpuCount,
       region_sign_list: c.regions.flatMap(r => r.signs), default_order: true,
       machine_tag_name: [], mount_net_disk: false, cpu_arch: [], chip_corp: [],
       instance_disk_size_order: '', date_range: '', date_from: '', date_to: '', pay_price_order: '', gpu_idle_type: ''
-    }, account); }
+    }, account, pageSize); }
     powerOn(uuid, account) { return this.call('/api/v1/instance/power_on', { instance_uuid: uuid }, account); }
     powerOff(uuid, account) { return this.call('/api/v1/instance/power_off', { instance_uuid: uuid }, account); }
     machineDetail(machineId, account) { return this.call('/api/v1/machine/detail', { machine_id: machineId }, account); }
@@ -585,7 +624,7 @@
   if (typeof module === 'object' && module.exports) {
     module.exports = { Api, ApiError, Engine, fresh, compareVersion, matchesMachine, sortMachines, createPayload,
       cloneSourceConfig, cloneTargetConfig, cloneDefaults, clonePayload, cloneDataReady, applyCloneFilters, hasEnoughGpu,
-      groupRegions, regionalGpuOptions, availableDrivers, instanceDisplay, flattenImages, isGpuRunning,
+      groupRegions, regionalGpuOptions, priceCents, formatPriceCents, formatPriceRange, machinePaygPrice, extractGpuPriceTiers, availableDrivers, instanceDisplay, flattenImages, isGpuRunning,
       parseRetryAfter, isRateLimit, pushLog, serverChanUrl, validateNew }; return;
   }
   if (window.top !== window.self || document.getElementById('autodl-helper-host')) return;
@@ -594,7 +633,8 @@
       const user = JSON.parse(localStorage.getItem('user') || '{}');
       const identity = user.uuid || user.id;
       return { token: localStorage.getItem('token'), account: identity ? `${identity}:${user.sub_name || ''}` : '',
-        subUser: !!user.sub_name, appVersion: JSON.parse(localStorage.getItem('app_version') || '{}').version || '0.0.0' };
+        subUser: !!user.sub_name, appVersion: JSON.parse(localStorage.getItem('app_version') || '{}').version || '0.0.0',
+        memberLevel: user.member_level || 'normal_user' };
     } catch { return { token: null, account: '' }; }
   }
   const read = () => GM_getValue(KEY, fresh());
@@ -754,14 +794,14 @@
     .selected:hover:not(:disabled){background:var(--primary-soft);border-color:var(--primary)}
     .muted{color:var(--text-muted);font-size:var(--fs-sm);line-height:1.5;margin:4px 0 0}
     .section{padding:0;min-width:0}
-    .section + .section{margin-top:16px;padding-top:16px;border-top:1px solid var(--border)}
+    .section + .section,.section + .clone-filter-editor{margin-top:16px;padding-top:16px;border-top:1px solid var(--border)}
     .section-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;margin-bottom:8px}
     .section-title{font-size:var(--fs-body);font-weight:600;line-height:20px;margin:0;color:var(--text)}
     .section-meta{font-size:var(--fs-sm);line-height:20px;color:var(--text-muted);font-variant-numeric:tabular-nums}
     .section fieldset{border:0;padding:0;margin:0;min-width:0}
     .section fieldset:disabled{opacity:.52}
     .field{display:flex;flex-direction:column;gap:4px;min-width:0}
-    .field + .field,.grid + .field,.field + .grid,.grid + .grid,.picker-block:not([hidden]) + .grid,.picker-block:not([hidden]) + .field,.driver-block + .grid{margin-top:12px}
+    .field + .field,.grid + .field,.field + .grid,.grid + .grid,.picker-block:not([hidden]) + .picker-block:not([hidden]),.picker-block:not([hidden]) + .grid,.picker-block:not([hidden]) + .field,.driver-block + .grid{margin-top:12px}
     .field-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
     .field-label{font-size:var(--fs-sm);font-weight:500;line-height:20px;color:var(--text-secondary)}
     .field-hint{font-size:var(--fs-sm);line-height:20px;color:var(--text-muted)}
@@ -774,17 +814,23 @@
     .grid-image{display:grid;grid-template-columns:160px minmax(0,1fr);gap:12px;align-items:end}
     .field-note{margin:4px 0 0;font-size:var(--fs-sm);line-height:1.5;color:var(--text-muted)}
     .section-desc{margin:0 0 12px;font-size:var(--fs-sm);line-height:1.5;color:var(--text-muted)}
-    .picker-block{display:flex;flex-direction:column;gap:8px}
+    .picker-block{display:flex;flex-direction:column;gap:8px;min-width:0}
     .picker-title{font-size:var(--fs-sm);font-weight:500;line-height:20px;color:var(--text-secondary)}
-    .picks{display:flex;gap:8px;flex-wrap:wrap;max-height:144px;overflow-y:auto}
+    .picks{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;min-width:0}
     .picks:empty{display:none}
-    .picks button{height:32px;padding:0 12px;font-size:var(--fs-sm)}
+    .picks button{display:block;width:100%;min-width:0;height:32px;line-height:30px;padding:0 8px;font-size:var(--fs-sm);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center}
+    .picks button.pick-priced{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;height:48px;line-height:16px;padding:4px 8px}
+    .pick-name,.pick-price{width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center;line-height:16px}
+    .pick-name{font-weight:500}
+    .pick-price{font-weight:400;color:var(--text-muted);font-variant-numeric:tabular-nums}
+    .picks button.selected .pick-price{color:var(--primary)}
     .ordered-list{border:1px solid var(--border);border-radius:6px;overflow:hidden;background:var(--bg)}
     .ordered-list:empty{display:none}
     .ordered{display:flex;gap:8px;align-items:center;height:36px;padding:0 8px 0 12px;border-bottom:1px solid var(--border);font-size:var(--fs-sm)}
     .ordered:last-child{border-bottom:0}
     .ordered-idx{width:20px;flex:none;font-family:var(--mono);color:var(--text-muted);font-variant-numeric:tabular-nums}
     .ordered-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);font-weight:500}
+    .ordered-price{flex:none;font-size:var(--fs-sm);color:var(--text-muted);font-variant-numeric:tabular-nums}
     .ordered-btn{width:24px;height:24px;padding:0;font-size:var(--fs-sm);background:var(--surface)}
     .driver-block{margin-top:12px;display:flex;flex-direction:column;gap:8px}
     .driver-choices{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
@@ -862,14 +908,21 @@
     .log-item-error{background:var(--danger-bg)}
     .tabular{font-variant-numeric:tabular-nums}
     [hidden]{display:none!important}
-    @media(max-width:520px){.grid,.grid-image,.status-grid{grid-template-columns:1fr}.status-cell + .status-cell{border-left:0;border-top:1px solid var(--border)}.driver-choices{grid-template-columns:repeat(2,minmax(0,1fr))}.panel,.launcher{right:16px}.panel{width:calc(100vw - 32px)}.view-footer{flex-direction:column;align-items:stretch;gap:8px}.footer-actions{width:100%;margin-left:0}.footer-actions button{flex:1}}
+    @media(max-width:520px){.grid,.grid-image,.status-grid{grid-template-columns:1fr}.status-cell + .status-cell{border-left:0;border-top:1px solid var(--border)}.driver-choices,.picks{grid-template-columns:repeat(2,minmax(0,1fr))}.panel,.launcher{right:16px}.panel{width:calc(100vw - 32px)}.view-footer{flex-direction:column;align-items:stretch;gap:8px}.footer-actions{width:100%;margin-left:0}.footer-actions button{flex:1}}
   `);
   const panel = el('section', { class: 'panel', hidden: true, 'aria-label': 'AutoDL 抢卡助手' });
+  let openedOnce = false;
+  const defaultTab = () => read().tasks.some(t => t.account === session().account && active(t))
+    ? 'tasks'
+    : (location.pathname.startsWith('/create') ? 'new' : 'existing');
   const setOpen = open => {
     panel.hidden = !open;
     launcher.classList.toggle('primary', !open);
     launcher.setAttribute('aria-expanded', String(open));
-    if (open) renderTasks();
+    if (open) {
+      if (!openedOnce) { openedOnce = true; show(defaultTab()); }
+      else renderTasks();
+    }
   };
   const launcher = button('AutoDL 抢卡', () => setOpen(panel.hidden), 'launcher primary');
   launcher.setAttribute('aria-expanded', 'false');
@@ -1021,12 +1074,12 @@
           el('div', { class: 'task-msg' }, t.message || '等待首次检查'));
         const kv = [];
         if (t.kind === 'new') {
-          kv.push(...kvRow('目标配置', `${t.config.gpus.join(' → ')} × ${t.config.gpuCount} 卡 · ${t.config.regions.map(r => r.name).join(' → ')}${t.config.minMemoryGb ? ` · 内存≥${t.config.minMemoryGb}GB` : ''}`));
+          kv.push(...kvRow('目标配置', `${formatGpuTarget(t.config.gpus, t.config.gpuPrices)} × ${t.config.gpuCount} 卡 · ${t.config.regions.map(r => r.name).join(' → ')}${t.config.minMemoryGb ? ` · 内存≥${t.config.minMemoryGb}GB` : ''}`));
           kv.push(...kvRow('使用镜像', t.config.image.name));
         }
         if (t.kind === 'clone') {
           kv.push(...kvRow('原实例', `${t.sourceUuid}${t.completedVia === 'original' ? '（已直接开机，未克隆）' : ''}`, !t.completedVia));
-          kv.push(...kvRow('备用克隆', `${t.targetFilters ? `${t.targetFilters.gpus.join(' → ')} × ${t.targetFilters.gpuCount} 卡${t.targetFilters.minMemoryGb ? ` · 内存≥${t.targetFilters.minMemoryGb}GB` : ''}` : '沿用原配置'} · 同地区含数据盘`));
+          kv.push(...kvRow('备用克隆', `${t.targetFilters ? `${formatGpuTarget(t.targetFilters.gpus, t.targetFilters.gpuPrices)} × ${t.targetFilters.gpuCount} 卡${t.targetFilters.minMemoryGb ? ` · 内存≥${t.targetFilters.minMemoryGb}GB` : ''}` : '沿用原配置'} · 同地区含数据盘`));
         }
         if (t.instanceUuid) kv.push(...kvRow('实例 ID', t.instanceUuid, true));
         if (kv.length) item.append(el('div', { class: 'kv-list' }, ...kv));
@@ -1078,10 +1131,12 @@
   const instanceCountMeta = el('span', { class: 'section-meta' }, '加载中…');
   const existingFooterMeta = el('span', { class: 'footer-meta' }, '未选择实例');
   const instanceList = el('div', { class: 'instance-list' }, el('p', { class: 'empty-row' }, '正在加载实例…')), selectedInstances = new Map();
+  let syncExistingForm = () => {};
   function updateExistingMeta() {
     const n = selectedInstances.size;
     instanceCountMeta.textContent = loadedInstanceCount ? (n ? `已选 ${n} / ${loadedInstanceCount}` : `共 ${loadedInstanceCount} 个实例`) : '0 个实例';
     existingFooterMeta.textContent = n ? `已选 ${n} 个实例 · 原实例优先` : '请先勾选目标实例';
+    syncExistingForm();
   }
   async function loadInstances() {
     const generation = ++instancesGeneration, account = session().account;
@@ -1110,7 +1165,7 @@
     updateExistingMeta();
     refreshCloneEditor();
   }
-  const clonePanel = el('section', { class: 'section clone-filter-editor' });
+  const clonePanel = el('div', { class: 'clone-filter-editor' });
   const startExistingButton = button('启动所选实例抢卡', safeAction(async () => {
     if (!selectedInstances.size) throw new Error('请先选择实例');
     const account = session().account;
@@ -1127,31 +1182,93 @@
     enableSound().catch(() => {}); show('tasks'); loop();
   }), 'primary btn-lg');
   views.existing.append(
-    el('div', { class: 'view-scroll' }, section(null, '选择已有实例', instanceCountMeta, instanceList), clonePanel),
+    el('div', { class: 'view-scroll' }, section(1, '选择已有实例', instanceCountMeta, instanceList), clonePanel),
     el('div', { class: 'view-footer' }, existingFooterMeta, el('div', { class: 'footer-actions' }, startExistingButton)));
 
-  function orderedPicker(title, onChange = () => {}) {
-    const selected = [], available = el('div', { class: 'picks' }), ordered = el('div', { class: 'ordered-list' }); let options = [];
+  const gpuPriceCache = new Map();
+  async function fetchGpuPrices(regions, account, memberLevel) {
+    const signs = [...new Set(regions.flatMap(r => r.signs))].sort();
+    const key = `${account}|${memberLevel}|${signs.join(',')}`;
+    if (gpuPriceCache.has(key)) return gpuPriceCache.get(key);
+    const rows = await api.machines({ gpus: [], regions, gpuCount: 1 }, account, true, 2000);
+    const tiers = extractGpuPriceTiers(rows, memberLevel);
+    if (Object.keys(tiers).length) gpuPriceCache.set(key, tiers);
+    return tiers;
+  }
+  function createGpuPriceFilter() {
+    const node = el('div', { class: 'picker-block', hidden: true });
+    let tiers = {}, selectedGpus = [];
+    const chosen = new Map();
+    function render() {
+      const multi = selectedGpus.filter(name => (tiers[name]?.length || 0) >= 2);
+      node.hidden = !multi.length;
+      node.replaceChildren(...multi.map(name => {
+        const list = tiers[name];
+        const cur = chosen.get(name) || new Set();
+        const picks = el('div', { class: 'picks' },
+          button('不限', () => { chosen.delete(name); render(); }, cur.size ? '' : 'selected'),
+          ...list.map(c => button(formatPriceCents(c), () => {
+            const next = new Set(cur);
+            if (next.has(c)) next.delete(c); else next.add(c);
+            if (!next.size || next.size === list.length) chosen.delete(name); else chosen.set(name, next);
+            render();
+          }, cur.has(c) ? 'selected' : '')));
+        return el('div', { class: 'picker-block' }, el('div', { class: 'picker-title' }, `${name} 价格`), picks);
+      }));
+    }
+    return {
+      node,
+      setTiers(map) { tiers = map || {}; for (const [name, set] of chosen) if ((tiers[name]?.length || 0) < 2) chosen.delete(name); else { for (const c of set) if (!tiers[name].includes(c)) set.delete(c); if (!set.size) chosen.delete(name); } render(); },
+      sync(names) { selectedGpus = [...names]; for (const name of [...chosen.keys()]) if (!selectedGpus.includes(name)) chosen.delete(name); render(); },
+      read() {
+        const out = {};
+        for (const name of selectedGpus) {
+          const list = tiers[name], set = chosen.get(name);
+          if (list?.length >= 2 && set?.size && set.size < list.length) out[name] = [...set].sort((a, b) => a - b);
+        }
+        return out;
+      }
+    };
+  }
+  function orderedPicker(title, onChange = () => {}, showPrice = false) {
+    const selected = [], available = el('div', { class: 'picks' }), ordered = el('div', { class: 'ordered-list' });
+    let options = [], prices = {}, priceStatus = 'idle';
     const node = el('div', { class: 'picker-block', hidden: true }, title ? el('div', { class: 'picker-title' }, title) : null, available, ordered);
+    const priceLabel = name => showPrice ? (formatPriceRange(prices[name]) || (priceStatus === 'loading' ? '加载中…' : '暂无报价')) : '';
     function render() {
       node.hidden = !options.length;
-      available.replaceChildren(...options.map(o => button(o.name, () => {
-        const i = selected.findIndex(x => x.id === o.id);
-        if (i >= 0) selected.splice(i, 1); else selected.push(o);
-        render(); onChange();
-      }, selected.some(x => x.id === o.id) ? 'selected' : '')));
+      available.replaceChildren(...options.map(o => {
+        const isSelected = selected.some(x => x.id === o.id);
+        const price = priceLabel(o.name);
+        const cls = [showPrice ? 'pick-priced' : '', isSelected ? 'selected' : ''].filter(Boolean).join(' ');
+        const b = showPrice
+          ? el('button', { type: 'button', onclick: () => toggle(o), class: cls, 'aria-label': o.name },
+              el('span', { class: 'pick-name' }, o.name),
+              el('span', { class: 'pick-price' }, price))
+          : button(o.name, () => toggle(o), cls);
+        b.title = price ? `${o.name} · ${price}` : o.name;
+        return b;
+      }));
       ordered.replaceChildren(...selected.map((o, i) => {
         const up = button('↑', () => { if (i > 0) { [selected[i - 1], selected[i]] = [selected[i], selected[i - 1]]; render(); } }, 'ordered-btn');
         const down = button('↓', () => { if (i < selected.length - 1) { [selected[i + 1], selected[i]] = [selected[i], selected[i + 1]]; render(); } }, 'ordered-btn');
         up.disabled = i === 0; down.disabled = i === selected.length - 1;
         up.setAttribute('aria-label', '上移'); down.setAttribute('aria-label', '下移');
+        const price = priceLabel(o.name);
         return el('div', { class: 'ordered' },
           el('span', { class: 'ordered-idx' }, `${i + 1}.`),
           el('span', { class: 'ordered-name' }, o.name),
+          showPrice ? el('span', { class: 'ordered-price' }, price) : null,
           up, down);
       }));
     }
+    function toggle(o) {
+      const i = selected.findIndex(x => x.id === o.id);
+      if (i >= 0) selected.splice(i, 1); else selected.push(o);
+      render(); onChange();
+    }
     return { node, get: () => clone(selected),
+      setPrices(map, status = 'ready') { prices = map || {}; priceStatus = status; render(); },
       setOptions(list, defaultIds = null) {
         options = list;
         const refreshed = defaultIds
@@ -1213,27 +1330,74 @@
       read: () => ({ mode: mode.value, value: mode.value === 'minimum' ? minimum.value : mode.value === 'exact' ? [...exactVersions].join(',') : '' })
     };
   }
+  function createTargetFields({ driverKey, labels, getRegions, isReady = () => true, onChange = () => {}, onRefresh = () => {} }) {
+    const driver = createDriverFilter(labels.driverMode, labels.driverMin, labels.driverHint, onRefresh);
+    const priceFilter = createGpuPriceFilter();
+    const count = input('number', 1, { min: 1, step: 1 });
+    const memory = input('number', 0, { min: 0, step: 'any' });
+    const minExpand = input('number', 0, { min: 0, step: 1 });
+    const expand = input('number', 0, { min: 0, step: 1 });
+    const gpuPicker = orderedPicker(labels.pickerTitle || '', () => {
+      const names = gpuPicker.get().map(g => g.name);
+      priceFilter.sync(names);
+      cancelAuto(driverKey); driver.reset(); onChange(names);
+      if (names.length && isReady()) autoLoad(driverKey, () => driver.load(names, getRegions()));
+    }, true);
+    const filterNodes = [
+      el('div', { class: 'grid' }, label(labels.count, count), label(labels.memory, memory)),
+      ...(labels.memoryNote ? [el('p', { class: 'field-note' }, labels.memoryNote)] : []),
+      driver.node,
+      el('div', { class: 'grid' }, label(labels.minExpand, minExpand), label(labels.expand, expand)),
+      ...(labels.expandNote ? [el('p', { class: 'field-note' }, labels.expandNote)] : [])
+    ];
+    return {
+      gpuPicker, priceFilter, filterNodes,
+      setExpand(minGb, gb) { minExpand.value = String(minGb); expand.value = String(gb); },
+      clearOptions() { priceFilter.setTiers({}); gpuPicker.setPrices({}, 'unavailable'); gpuPicker.setOptions([]); },
+      applyOptions(options, regions, account, isCurrent, defaultIds = null) {
+        priceFilter.setTiers({});
+        gpuPicker.setPrices({}, options.length ? 'loading' : 'unavailable');
+        gpuPicker.setOptions(options, defaultIds);
+        if (!options.length) return;
+        fetchGpuPrices(regions, account, session().memberLevel).then(
+          tiers => {
+            if (!isCurrent()) return;
+            gpuPicker.setPrices(tiers, 'ready');
+            priceFilter.setTiers(tiers);
+          },
+          () => { if (isCurrent()) gpuPicker.setPrices({}, 'unavailable'); }
+        );
+      },
+      read: () => ({
+        gpus: gpuPicker.get().map(g => g.name), gpuPrices: priceFilter.read(), memberLevel: session().memberLevel,
+        gpuCount: Number(count.value), driver: driver.read(),
+        minExpandGb: Number(minExpand.value), expandGb: Number(expand.value), minMemoryGb: Number(memory.value)
+      })
+    };
+  }
   let refreshNewForm = () => {};
-  const newDriver = createDriverFilter('显卡驱动筛选', '最低驱动版本', '选 GPU 后加载', () => refreshNewForm());
-  const gpuPicker = orderedPicker('', () => {
-    resetImages('选择 GPU 后自动加载镜像'); cancelAuto('drivers'); newDriver.reset(); refreshNewForm();
-    if (gpuPicker.get().length) {
-      autoLoad('drivers', () => newDriver.load(gpuPicker.get().map(g => g.name), regionPicker.get()));
-      autoLoad('images', loadImages);
-    }
+  const newTarget = createTargetFields({
+    driverKey: 'drivers',
+    labels: {
+      count: '每个实例 GPU 数量', memory: '实例最低内存（GB，0 不限制）',
+      driverMode: '显卡驱动筛选', driverMin: '最低驱动版本', driverHint: '选 GPU 后加载',
+      minExpand: '主机可扩容容量至少（GB）', expand: '实际额外扩容（GB，0 使用基础盘）'
+    },
+    getRegions: () => regionPicker.get(),
+    onChange(names) {
+      resetImages('选择 GPU 后自动加载镜像'); refreshNewForm();
+      if (names.length) autoLoad('images', loadImages);
+    },
+    onRefresh: () => refreshNewForm()
   });
   const regionPicker = orderedPicker('', () => {
-    gpuQueryGeneration++; gpuPicker.setOptions([]);
+    gpuQueryGeneration++; newTarget.clearOptions();
     cancelAuto('gpus');
     gpuHint.textContent = regionPicker.get().length ? '正在加载 GPU…' : '请先选择地区';
     refreshNewForm();
     if (regionPicker.get().length) autoLoad('gpus', loadRegionGpus);
   });
   const taskName = input('text', '', { placeholder: '例如：训练任务 A' });
-  const gpuCount = input('number', 1, { min: 1, step: 1 });
-  const minMemory = input('number', 0, { min: 0, step: 'any' });
-  const minExpand = input('number', 0, { min: 0, step: 1 });
-  const expand = input('number', 0, { min: 0, step: 1 });
   const imageType = el('select', {}, el('option', { value: 'base' }, '官方基础镜像'), el('option', { value: 'private' }, '我的私有镜像'));
   const imageSelect = el('select', {}, el('option', { value: '' }, '选择 GPU 后自动加载镜像'));
   let images = [], imageQueryGeneration = 0, gpuQueryGeneration = 0;
@@ -1244,7 +1408,7 @@
     imageQueryGeneration++; images = [];
     imageSelect.replaceChildren(el('option', { value: '' }, text));
   }
-  imageType.addEventListener('change', () => { resetImages('正在自动加载镜像…'); refreshNewForm(); if (gpuPicker.get().length) autoLoad('images', loadImages); });
+  imageType.addEventListener('change', () => { resetImages('正在自动加载镜像…'); refreshNewForm(); if (newTarget.gpuPicker.get().length) autoLoad('images', loadImages); });
   imageSelect.addEventListener('change', () => refreshNewForm());
   async function loadRegions() {
     const account = session().account;
@@ -1265,7 +1429,7 @@
       ]);
       if (generation !== gpuQueryGeneration || account !== session().account) return;
       const options = regionalGpuOptions(regional, catalog);
-      gpuPicker.setOptions(options);
+      newTarget.applyOptions(options, regions, account, () => generation === gpuQueryGeneration && account === session().account);
       gpuHint.textContent = options.length ? `可选 ${options.length} 种（含无卡型号）` : '所选地区无可用 GPU';
     } catch (error) {
       if (generation !== gpuQueryGeneration || account !== session().account) return;
@@ -1273,7 +1437,7 @@
     } finally { if (generation === gpuQueryGeneration) refreshNewForm(); }
   }
   async function loadImages() {
-    const gpus = gpuPicker.get(); if (!gpus.length) throw new Error('先选择 GPU 型号');
+    const gpus = newTarget.gpuPicker.get(); if (!gpus.length) throw new Error('先选择 GPU 型号');
     const architectures = new Set(gpus.map(g => `${g.chip_corp}/${g.cpu_arch}`));
     if (architectures.size !== 1) throw new Error('同一任务的 GPU 需使用相同芯片厂商和 CPU 架构，以匹配镜像');
     const generation = ++imageQueryGeneration, type = imageType.value;
@@ -1288,18 +1452,14 @@
       ...images.map(i => el('option', { value: i.uuid }, i.name)));
     refreshNewForm();
   }
-  const filtersFields = el('fieldset', {},
-    el('div', { class: 'grid' }, label('每个实例 GPU 数量', gpuCount), label('实例最低内存（GB，0 不限制）', minMemory)),
-    newDriver.node,
-    el('div', { class: 'grid' }, label('主机可扩容容量至少（GB）', minExpand), label('实际额外扩容（GB，0 使用基础盘）', expand)));
+  const filtersFields = el('fieldset', {}, ...newTarget.filterNodes);
   const imageFields = el('fieldset', {},
     el('div', { class: 'grid-image' }, label('镜像来源', imageType), label('使用的镜像', imageSelect)));
   const startNewButton = button('添加并启动新实例任务', safeAction(async () => {
       const image = images.find(i => i.uuid === imageSelect.value && i.type === imageType.value);
-      const selectedGpus = gpuPicker.get();
+      const selectedGpus = newTarget.gpuPicker.get();
       if (image && selectedGpus.some(g => g.chip_corp !== image.chip_corp || g.cpu_arch !== image.cpu_arch)) throw new Error('GPU 架构已更改，请重新读取镜像');
-      const c = { gpus: selectedGpus.map(g => g.name), regions: regionPicker.get(), gpuCount: Number(gpuCount.value),
-        driver: newDriver.read(), minExpandGb: Number(minExpand.value), expandGb: Number(expand.value), minMemoryGb: Number(minMemory.value), image };
+      const c = { ...newTarget.read(), regions: regionPicker.get(), image };
       validateNew(c);
       const account = session().account; if (!account) throw new Error('请先登录 AutoDL');
       const id = uid();
@@ -1307,12 +1467,12 @@
         const name = taskName.value.trim() || `新实例任务 ${s.tasks.length + 1}`;
         s.tasks.push({ id, marker: `ADLH-${id}`, kind: 'new', name,
           account, config: c, status: 'active', createdAt: Date.now(), nextAt: 0, message: '等待空闲 GPU' });
-        pushLog(s, 'info', `已创建任务，目标 ${c.gpus.join(' → ')} × ${c.gpuCount}（${c.regions.map(r => r.name).join(' → ')}）`, { task: name });
+        pushLog(s, 'info', `已创建任务，目标 ${formatGpuTarget(c.gpus, c.gpuPrices)} × ${c.gpuCount}（${c.regions.map(r => r.name).join(' → ')}）`, { task: name });
       });
       enableSound().catch(() => {}); show('tasks'); loop();
     }), 'primary btn-lg');
   refreshNewForm = () => {
-    const regions = regionPicker.get(), gpus = gpuPicker.get(), hasGpu = gpus.length > 0;
+    const regions = regionPicker.get(), gpus = newTarget.gpuPicker.get(), hasGpu = gpus.length > 0;
     filtersFields.disabled = !hasGpu; imageFields.disabled = !hasGpu;
     startNewButton.disabled = !hasGpu || !imageSelect.value;
     if (!regions.length) newFooterMeta.textContent = '请先选择地区';
@@ -1323,36 +1483,45 @@
   views.new.append(
     el('div', { class: 'view-scroll' },
       section(1, '选择地区', '优先 GPU 型号，其次地区（↑↓ 调序）', regionPicker.node),
-      section(2, '选择 GPU', gpuHint, gpuPicker.node),
+      section(2, '选择 GPU', gpuHint, newTarget.gpuPicker.node, newTarget.priceFilter.node),
       section(3, '设置筛选条件', '内存按每卡内存 × 卡数计算', filtersFields),
       section(4, '选择镜像', null, imageFields),
       section(5, '创建监控任务', null, label('任务名称', taskName))),
     el('div', { class: 'view-footer' }, newFooterMeta, el('div', { class: 'footer-actions' }, startNewButton)));
   refreshNewForm();
 
-  // 克隆目标与新实例使用相同筛选结构；地区和镜像固定由源实例提供。
+  // 克隆目标与新实例共用筛选组件；地区和镜像固定由源实例提供。
   let cloneScopeKey = '', cloneScopeGeneration = 0, cloneRegions = [], cloneScopeReady = false;
-  const cloneScopeHint = el('span', { class: 'section-meta' }, '地区固定为源实例地区');
-  const cloneCount = input('number', 1, { min: 1, step: 1 });
-  const cloneMemory = input('number', 0, { min: 0, step: 'any' });
-  const cloneMinExpand = input('number', 0, { min: 0, step: 1 });
-  const cloneExpand = input('number', 0, { min: 0, step: 1 });
-  const cloneDriver = createDriverFilter('克隆显卡驱动筛选', '克隆最低驱动版本', '选目标 GPU 后加载');
-  const cloneGpuPicker = orderedPicker('目标 GPU（↑↓ 调优先级）', () => {
-    cancelAuto('clone-drivers'); cloneDriver.reset();
-    if (cloneGpuPicker.get().length && cloneScopeReady) {
-      autoLoad('clone-drivers', () => cloneDriver.load(cloneGpuPicker.get().map(g => g.name), cloneRegions));
-    }
+  const cloneScopeHint = el('span', { class: 'section-meta' }, '请先选择实例');
+  const cloneTarget = createTargetFields({
+    driverKey: 'clone-drivers',
+    labels: {
+      count: '克隆 GPU 数量', memory: '克隆实例最低内存（GB，0 不限制）',
+      driverMode: '克隆显卡驱动筛选', driverMin: '克隆最低驱动版本', driverHint: '选目标 GPU 后加载',
+      minExpand: '克隆主机可扩容容量至少（GB）', expand: '克隆实际额外扩容（GB）', expandNote: '扩容不足源盘时自动补足。'
+    },
+    getRegions: () => cloneRegions,
+    isReady: () => cloneScopeReady,
+    onChange: () => syncExistingForm(),
+    onRefresh: () => syncExistingForm()
   });
+  const cloneFiltersFields = el('fieldset', {}, ...cloneTarget.filterNodes);
+  syncExistingForm = () => {
+    const hasSource = selectedInstances.size > 0;
+    const hasGpu = cloneTarget.gpuPicker.get().length > 0;
+    cloneFiltersFields.disabled = !hasSource || !cloneScopeReady || !hasGpu;
+    startExistingButton.disabled = !hasSource || !cloneScopeReady || !hasGpu;
+  };
   function refreshCloneEditor() {
     const rows = [...selectedInstances.values()];
     const key = `${session().account}|${rows.map(r => `${r.uuid}:${r.region_sign}`).sort().join('|')}`;
     if (key === cloneScopeKey) return;
     cloneScopeKey = key; cloneScopeGeneration++; cloneScopeReady = false;
-    cancelAuto('clone-gpus'); cloneGpuPicker.setOptions([]); cloneRegions = [];
-    cloneMinExpand.value = '0'; cloneExpand.value = '0';
-    if (!rows.length) { cloneScopeHint.textContent = '地区固定为源实例地区'; return; }
+    cancelAuto('clone-gpus'); cloneTarget.clearOptions(); cloneRegions = [];
+    cloneTarget.setExpand(0, 0);
+    if (!rows.length) { cloneScopeHint.textContent = '请先选择实例'; syncExistingForm(); return; }
     cloneScopeHint.textContent = '正在加载源地区 GPU…';
+    syncExistingForm();
     autoLoad('clone-gpus', loadCloneGpus);
   }
   async function loadCloneGpus() {
@@ -1369,31 +1538,27 @@
     ]);
     if (generation !== cloneScopeGeneration || account !== session().account) return;
     const common = regional.map(rows => new Set(regionalGpuOptions(rows, catalog).map(g => g.id)));
-    const options = catalog.filter(g => common.every(set => set.has(g.gpu_name))).map(g => ({ ...g, id: g.gpu_name, name: g.gpu_name }));
+    const options = sortByName(catalog.filter(g => common.every(set => set.has(g.gpu_name))).map(g => ({ ...g, id: g.gpu_name, name: g.gpu_name })));
     const snapMap = Object.fromEntries(sources.map((source, i) => [source.uuid, snapshots[i]]));
     const defaults = cloneDefaults(sources, snapMap, options);
     cloneRegions = uniqueRegions; cloneScopeReady = true;
-    cloneMinExpand.value = String(defaults.minExpandGb);
-    cloneExpand.value = String(defaults.expandGb);
-    cloneGpuPicker.setOptions(options, defaults.gpuIds);
+    cloneTarget.setExpand(defaults.minExpandGb, defaults.expandGb);
+    cloneTarget.applyOptions(options, uniqueRegions, account, () => generation === cloneScopeGeneration && account === session().account, defaults.gpuIds);
     cloneScopeHint.textContent = `固定地区：${uniqueRegions.map(r => r.name).join('、')}${common.length > 1 ? '（仅列共同卡型）' : ''}`;
+    syncExistingForm();
   }
   function readCloneFilters() {
     if (!cloneScopeReady) throw new Error('请等待克隆目标卡型加载完成');
-    const c = { gpus: cloneGpuPicker.get().map(g => g.name), gpuCount: Number(cloneCount.value),
-      driver: cloneDriver.read(),
-      minExpandGb: Number(cloneMinExpand.value), expandGb: Number(cloneExpand.value), minMemoryGb: Number(cloneMemory.value) };
+    const c = cloneTarget.read();
     validateNew({ ...c, regions: cloneRegions, image: { uuid: 'source-instance' } }); return c;
   }
   clonePanel.append(
-    el('div', { class: 'section-head' }, el('h3', { class: 'section-title' }, '备用克隆目标'), cloneScopeHint),
-    el('p', { class: 'section-desc' }, '优先原实例；无卡或失败时同地区克隆（含数据盘），原实例保留。'),
-    cloneGpuPicker.node,
-    el('div', { class: 'grid' }, label('克隆 GPU 数量', cloneCount), label('克隆实例最低内存（GB，0 不限制）', cloneMemory)),
-    el('p', { class: 'field-note' }, '按每卡内存 × 目标卡数筛选总内存'),
-    cloneDriver.node,
-    el('div', { class: 'grid' }, label('克隆主机可扩容容量至少（GB）', cloneMinExpand), label('克隆实际额外扩容（GB）', cloneExpand)),
-    el('p', { class: 'field-note' }, '扩容不足源盘时自动补足。'));
+    section(2, '选择备用克隆 GPU', cloneScopeHint,
+      el('p', { class: 'section-desc' }, '优先原实例；无卡或失败时同地区克隆（含数据盘），原实例保留。'),
+      cloneTarget.gpuPicker.node,
+      cloneTarget.priceFilter.node),
+    section(3, '设置筛选条件', '内存按每卡内存 × 卡数计算', cloneFiltersFields));
+  syncExistingForm();
 
   const settings = read().settings;
   const interval = input('number', settings.intervalSeconds, { min: 1, step: 1 });
@@ -1425,6 +1590,6 @@
           await update(s => { s.settings = { intervalSeconds: n, sound: sound.checked, desktop: desktop.checked,
             serverChan: server.checked, sendKey: sendKey.value.trim() }; }); notice('设置已保存', 'ok');
         }), 'primary btn-lg'))));
-  show('tasks'); loop();
+  renderTasks(); loop();
   if (session().token) { autoLoad('regions', loadRegions, 0); autoLoad('instances', loadInstances, 0); }
 })();
