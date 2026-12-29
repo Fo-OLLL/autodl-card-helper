@@ -2,11 +2,11 @@
 // @name         AutoDL 抢卡助手
 // @namespace    autodl-card-helper
 // @version      0.3.10
-// @author       hysltway
-// @homepageURL  https://github.com/hysltway/autodl-card-helper
-// @supportURL   https://github.com/hysltway/autodl-card-helper/issues
-// @updateURL    https://raw.githubusercontent.com/hysltway/autodl-card-helper/main/autodl-helper.user.js
-// @downloadURL  https://raw.githubusercontent.com/hysltway/autodl-card-helper/main/autodl-helper.user.js
+// @author       Fo_OL, hysltway
+// @homepageURL  https://github.com/Fo-OLLL/autodl-card-helper
+// @supportURL   https://github.com/Fo-OLLL/autodl-card-helper/issues
+// @updateURL    https://raw.githubusercontent.com/Fo-OLLL/autodl-card-helper/main/autodl-helper.user.js
+// @downloadURL  https://raw.githubusercontent.com/Fo-OLLL/autodl-card-helper/main/autodl-helper.user.js
 // @description  多实例抢开机、多任务抢新实例、刷新恢复和可选 Server酱通知
 // @match        https://www.autodl.com/*
 // @run-at       document-idle

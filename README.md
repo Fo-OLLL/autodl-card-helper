@@ -5,7 +5,7 @@
 ## 安装与更新
 
 1. 在 Chrome / Edge 安装 Tampermonkey，开启允许运行用户脚本。
-2. 打开 [安装 / 更新脚本](https://raw.githubusercontent.com/hysltway/autodl-card-helper/main/autodl-helper.user.js) 完成安装；后续在 Tampermonkey 中执行「检查更新」升级同一脚本，即可保留已有任务、设置和 SendKey。
+2. 打开 [安装 / 更新脚本](https://raw.githubusercontent.com/Fo-OLLL/autodl-card-helper/main/autodl-helper.user.js) 完成安装；后续在 Tampermonkey 中执行「检查更新」升级同一脚本，即可保留已有任务、设置和 SendKey。
 3. 登录 `https://www.autodl.com`，点击右下角 **AutoDL 抢卡** 使用。首次展开时，当前账号有活跃任务会进入「任务」，无活跃任务则按页面自动进入「抢开机」或「抢新实例」。
 
 ## 界面预览
