@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AutoDL 抢卡助手
 // @namespace    autodl-card-helper
-// @version      0.3.7
+// @version      0.3.8
 // @homepageURL  https://github.com/hysltway/autodl-card-helper
 // @supportURL   https://github.com/hysltway/autodl-card-helper/issues
 // @updateURL    https://raw.githubusercontent.com/hysltway/autodl-card-helper/main/autodl-helper.user.js
@@ -705,38 +705,103 @@
     field.setAttribute('aria-label', text);
     return el('label', {}, el('span', {}, text), field);
   };
-  const section = (step, title, description, ...children) => el('section', { class: 'section' },
-    el('h3', { class: 'section-title' }, ...(step ? [el('span', { class: 'step' }, String(step))] : []), title),
+   const section = (step, title, description, ...children) => el('section', { class: 'section' },
+    el('h3', { class: 'section-title' }, step ? `${step}. ${title}` : title),
     description ? el('p', { class: 'muted' }, description) : null, ...children);
   const safeAction = fn => async () => { try { await fn(); } catch (error) { notice(error.message); } };
   const style = el('style', {}, `
-    :host{all:initial;font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;color:#24334a}
-    *{box-sizing:border-box}button,input,select{font:inherit}button{cursor:pointer;border:1px solid #d5dfeb;border-radius:7px;padding:5px 10px;background:#fff;color:#24334a}
-    button:hover{background:#edf3fa}button:disabled{opacity:.5;cursor:wait}.primary{background:#225bd6;color:white;border-color:#225bd6}.primary:hover{background:#1949b4}.danger{color:#ba2c36}
-    .launcher{position:fixed;right:22px;bottom:24px;z-index:2147483646;box-shadow:0 4px 20px #1233;padding:12px 18px}
-    .panel{position:fixed;right:22px;bottom:80px;width:min(600px,calc(100vw - 24px));max-height:80vh;overflow:auto;background:#fff;border:1px solid #d5dfeb;border-radius:14px;box-shadow:0 14px 60px #10203940;z-index:2147483646;padding:18px}
-    .head,.bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.head strong{font-size:19px}.tabs{display:flex;gap:7px;flex-wrap:wrap;margin:14px 0}.selected{background:#e8efff;color:#225bd6}
-    .muted{color:#61728c;font-size:12px;white-space:pre-line}.notice{background:#fff3d9;border-radius:7px;padding:8px;margin:10px 0;white-space:pre-wrap}
-    .card{border:1px solid #e0e7f0;border-radius:10px;padding:12px;margin:10px 0;overflow-wrap:anywhere}.success{border-color:#8cca9f;background:#f2fcf5}
-    label{display:flex;flex-direction:column;gap:4px;margin:10px 0}input,select{width:100%;border:1px solid #cdd8e6;border-radius:7px;padding:7px;background:white;color:#24334a}input[type=checkbox]{width:auto;margin:0 6px 0 0}
-    .check{display:flex;flex-direction:row;align-items:center;margin:8px 0}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.picks{display:flex;gap:6px;flex-wrap:wrap;max-height:155px;overflow:auto}.ordered{margin:6px 0;display:flex;gap:6px;align-items:center}.ordered span{flex:1}
-    .status{font-size:12px;color:#225bd6}[hidden]{display:none!important}
-    .top{position:sticky;top:-18px;z-index:2;background:#fff;margin:-18px -18px 10px;padding:18px 18px 0;border-bottom:1px solid #e2e9f2}
-    .section{background:#f5f8fc;border:1px solid #e1e8f2;border-radius:12px;padding:14px;margin:12px 0;min-width:0}
-    .section-title{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:650;margin:0 0 7px}.step{display:inline-flex;align-items:center;justify-content:center;width:23px;height:23px;flex:none;border-radius:7px;background:#e4edff;color:#225bd6;font-size:12px}
-    .section .picks{margin:10px 0}.section label:last-child{margin-bottom:0}.section .grid label{margin:6px 0}.section fieldset{border:0;padding:0;margin:0;min-width:0}.section fieldset:disabled{opacity:.6}.section .ordered{background:#fff;border-radius:7px;padding:4px 7px}.section .ordered button{padding:2px 8px}
-    .section-title + .muted{margin:0 0 10px}.section-footer{border-top:1px solid #e1e8f2;padding-top:12px;margin-top:12px}.section-footer button{width:100%;padding:9px}.picker-title{color:#4d5f7a;font-size:12px}
-    @media(max-width:520px){.grid{grid-template-columns:1fr;gap:0}.panel{right:12px;padding:14px}.top{top:-14px;margin:-14px -14px 10px;padding:14px 14px 0}}
-    .instance-option{background:#fff;border:1px solid #e1e8f2;border-radius:9px;padding:10px;gap:4px}.instance-detail{display:flex;flex-direction:column;gap:3px;min-width:0}.instance-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px}.state-badge{border-radius:5px;padding:1px 7px;background:#edf1f6;color:#61728c}.state-running{background:#e5f6eb;color:#18723b}.state-shutdown{background:#fdebed;color:#b32939}.driver-choices{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin:10px 0}.driver-choices label.check{display:flex;align-items:center;gap:8px;margin:0;padding:8px 10px;min-height:38px;background:#fff;border:1px solid #d5dfeb;border-radius:7px;font-variant-numeric:tabular-nums}.driver-choices input[type=checkbox]{flex:none;margin:0}.driver-choices label:has(input:checked){background:#e8efff;border-color:#a7bff5}
-    .log-list{display:flex;flex-direction:column;gap:6px;margin-top:10px}.log-item{border:1px solid #e1e8f2;border-radius:8px;padding:7px 9px;background:#fff;font:12px/1.55 ui-monospace,monospace;overflow-wrap:anywhere}.log-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px;color:#61728c}.log-text{white-space:pre-wrap;color:#24334a}.log-badge{border-radius:4px;padding:0 5px;font:11px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-weight:600;background:#edf1f6;color:#61728c}.log-action{background:#e8efff;color:#225bd6}.log-success{background:#e5f6eb;color:#18723b}.log-limit{background:#fff3d9;color:#9a5700}.log-warn{background:#fff6e0;color:#8a5a00}.log-error{background:#fdebed;color:#b32939}.log-item-limit{border-color:#f0cf8e;background:#fffcf4}.log-item-error{border-color:#f0b8bf;background:#fff8f9}.log-alert{border-radius:7px;padding:7px 9px;margin:8px 0;font-size:12px}.log-task{background:#fff;border:1px solid #e1e8f2;border-radius:8px;padding:8px 10px;margin-top:8px;font-size:12px}.log-filters{display:flex;gap:6px;flex-wrap:wrap}
+    :host{all:initial;--surface:#fff;--surface-subtle:#f4f6f8;--border:#e2e8f0;--border-strong:#cbd5e1;--text:#182230;--text-muted:#526072;--primary:#1d4ed8;--primary-hover:#1e40af;--primary-soft:#eff4ff;--primary-border:#b8cff8;--ok:#157347;--ok-bg:#eef8f2;--warn:#9a5700;--warn-bg:#fff8e6;--warn-border:#efd391;--danger:#b42318;--danger-bg:#fef2f2;--danger-border:#f1c0c0;--fs-title:16px;--fs-body:14px;--fs-sm:12px;--mono:"Cascadia Mono","SF Mono","Consolas",monospace;font:var(--fs-body)/1.5 "HarmonyOS Sans SC","MiSans","PingFang SC","Noto Sans SC","Microsoft YaHei UI","Microsoft YaHei","Hiragino Sans GB",sans-serif;color:var(--text)}
+    *{box-sizing:border-box}button,input,select{font:inherit}
+    button{cursor:pointer;border:1px solid var(--border-strong);border-radius:6px;padding:4px 12px;background:var(--surface);color:var(--text)}
+    button:hover{background:var(--surface-subtle)}button:disabled{opacity:.5;cursor:not-allowed}
+    button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+    .primary{background:var(--primary);color:#fff;border-color:var(--primary)}.primary:hover{background:var(--primary-hover);border-color:var(--primary-hover)}
+    .danger{color:var(--danger);border-color:var(--danger-border)}.danger:hover{background:var(--danger-bg)}
+    .launcher{position:fixed;right:24px;bottom:24px;z-index:2147483646;padding:8px 16px;font-weight:500;box-shadow:0 2px 8px rgba(15,23,42,.08);font-variant-numeric:tabular-nums}
+    .panel{position:fixed;right:24px;bottom:72px;width:min(600px,calc(100vw - 32px));height:min(680px,calc(100vh - 96px));display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--border-strong);border-radius:8px;box-shadow:0 2px 8px rgba(15,23,42,.08);z-index:2147483646;overflow:hidden}
+    .top{flex:none;background:var(--surface);padding:16px 16px 0;border-bottom:1px solid var(--border)}
+    .panel-body{flex:1;overflow-y:auto;padding:0 16px 16px}
+    .head,.bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.head strong{font-size:var(--fs-title);font-weight:600}
+    .tabs{display:flex;gap:16px;margin:8px 0 0;overflow-x:auto}
+    .tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;padding:8px 0;background:transparent;color:var(--text-muted);white-space:nowrap;font-weight:500}
+    .tabs button:hover{background:transparent;color:var(--text)}.tabs button.selected{background:transparent;color:var(--primary);border-bottom-color:var(--primary);font-weight:600}
+    .selected{background:var(--primary-soft);border-color:var(--primary-border);color:var(--primary)}
+    .muted{color:var(--text-muted);font-size:var(--fs-sm);white-space:pre-line;margin:4px 0}
+    .notice{background:var(--warn-bg);border:1px solid var(--warn-border);color:var(--warn);border-radius:6px;padding:8px 12px;margin:8px 0;font-size:var(--fs-sm);white-space:pre-wrap}
+    .notice-ok{background:var(--ok-bg);border-color:#b7e1c7;color:var(--ok)}
+    .card{border:1px solid var(--border);border-radius:6px;padding:12px;margin:12px 0;background:var(--surface);overflow-wrap:anywhere}
+    .card-meta{display:flex;flex-direction:column;gap:4px;margin-top:8px;font-size:var(--fs-sm);color:var(--text-muted);white-space:pre-line}
+    label{display:flex;flex-direction:column;gap:4px;margin:8px 0;font-size:var(--fs-body)}
+    input,select{width:100%;border:1px solid var(--border-strong);border-radius:6px;padding:8px 12px;background:var(--surface);color:var(--text)}
+    input[type=checkbox]{width:auto;margin:0;accent-color:var(--primary)}
+    .check{display:flex;flex-direction:row;align-items:center;gap:8px;margin:8px 0;cursor:pointer}
+    .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+    .picks{display:flex;gap:8px;flex-wrap:wrap;min-height:36px;max-height:160px;overflow-y:auto;margin:8px 0}
+    .ordered-list:not(:empty){border-top:1px solid var(--border);margin-top:8px}
+    .ordered{display:flex;gap:8px;align-items:center;padding:4px 0;border-bottom:1px solid var(--border);font-size:var(--fs-sm)}
+    .ordered span{flex:1;font-variant-numeric:tabular-nums}.ordered button{padding:4px 8px;font-size:var(--fs-sm)}
+    .status{font-size:var(--fs-sm);font-weight:600;color:var(--primary);margin-top:4px}
+    .status-success{color:var(--ok)}.status-cancelled{color:var(--text-muted)}
+    [hidden]{display:none!important}
+    .section{padding:12px 0;min-width:0}
+    .section + .section{border-top:1px solid var(--border)}
+    .section-title{font-size:var(--fs-body);font-weight:600;margin:0 0 8px;color:var(--text)}
+    .section fieldset{border:0;padding:0;margin:0;min-width:0}.section fieldset:disabled{opacity:.6}
+    .section-footer{padding-top:12px;margin-top:12px;border-top:1px solid var(--border)}.section-footer button{width:100%;padding:8px 16px;font-weight:500}
+    .action-bar{display:flex;align-items:center;gap:8px;padding-top:12px;margin-top:4px;border-top:1px solid var(--border);flex-wrap:wrap}
+    .picker-title{color:var(--text-muted);font-size:var(--fs-sm)}
+    .instance-list{border:1px solid var(--border);border-radius:6px;min-height:48px;background:var(--surface);overflow:hidden}
+    .instance-option{padding:12px;margin:0;border-bottom:1px solid var(--border);gap:12px}.instance-option:last-child{border-bottom:0}.instance-option:hover{background:var(--surface-subtle)}
+    .instance-detail{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+    .instance-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:var(--fs-sm)}
+    .empty-row{margin:0;padding:12px;color:var(--text-muted);font-size:var(--fs-sm)}
+    .state-badge{border-radius:4px;padding:0 4px;font-size:var(--fs-sm);font-weight:500;background:var(--surface-subtle);color:var(--text-muted)}
+    .state-running{background:var(--ok-bg);color:var(--ok)}.state-shutdown{background:var(--danger-bg);color:var(--danger)}
+    .driver-choices{display:grid;grid-template-columns:repeat(auto-fill,minmax(144px,1fr));gap:8px;margin:8px 0;min-height:40px}
+    .driver-choices label.check{gap:8px;margin:0;padding:8px 12px;min-height:36px;background:var(--surface);border:1px solid var(--border-strong);border-radius:6px;font-family:var(--mono);font-size:var(--fs-sm);font-variant-numeric:tabular-nums}
+    .driver-choices label:has(input:checked){background:var(--primary-soft);border-color:var(--primary-border);color:var(--primary)}
+    .log-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 0 8px;flex-wrap:wrap}
+    .log-filters{display:flex;gap:8px;flex-wrap:wrap}.log-filters button,.log-toolbar>button{padding:4px 12px;font-size:var(--fs-sm);font-variant-numeric:tabular-nums}
+    .log-list{border:1px solid var(--border);border-radius:6px;min-height:120px;background:var(--surface);overflow:hidden}
+    .log-item{padding:8px 12px;border-bottom:1px solid var(--border);font-size:var(--fs-sm);overflow-wrap:anywhere}.log-item:last-child{border-bottom:0}
+    .log-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;color:var(--text-muted)}
+    .log-meta{font-family:var(--mono);font-variant-numeric:tabular-nums}
+    .log-text{white-space:pre-wrap;color:var(--text)}
+    .log-level{font-size:var(--fs-sm);font-weight:600;color:var(--text-muted)}
+    .log-action{color:var(--primary)}.log-success{color:var(--ok)}
+    .log-badge{border-radius:4px;padding:0 4px;font-size:var(--fs-sm);font-weight:600;background:var(--surface-subtle);color:var(--text-muted)}
+    .log-badge.log-action{background:var(--primary-soft);color:var(--primary)}
+    .log-limit{background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn-border)}
+    .log-warn{background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn-border)}
+    .log-error{background:var(--danger-bg);color:var(--danger);border:1px solid var(--danger-border)}
+    .log-item-limit{background:var(--warn-bg)}.log-item-error{background:var(--danger-bg)}
+    .log-alert{border-radius:6px;padding:8px 12px;margin:8px 0;font-size:var(--fs-sm)}
+    .log-task{border-top:1px solid var(--border);padding-top:8px;margin-top:8px;font-size:var(--fs-sm)}
+    .task-note{margin:12px 0 0;color:var(--text-muted);font-size:var(--fs-sm)}
+    .tabular{font-variant-numeric:tabular-nums}
+    .tab-note{margin:12px 0 0;color:var(--text-muted);font-size:var(--fs-sm)}
+    .card-actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+    @media(max-width:520px){.grid{grid-template-columns:1fr;gap:0}.panel{right:16px;width:calc(100vw - 32px)}}
   `);
-  const panel = el('section', { class: 'panel', hidden: true });
-  const launcher = button('AutoDL 抢卡', () => { panel.hidden = !panel.hidden; renderTasks(); }, 'launcher primary');
+  const panel = el('section', { class: 'panel', hidden: true, 'aria-label': 'AutoDL 抢卡助手' });
+  const setOpen = open => {
+    panel.hidden = !open;
+    launcher.classList.toggle('primary', !open);
+    launcher.setAttribute('aria-expanded', String(open));
+    if (open) renderTasks();
+  };
+  const launcher = button('AutoDL 抢卡', () => setOpen(panel.hidden), 'launcher primary');
+  launcher.setAttribute('aria-expanded', 'false');
   const noticeBox = el('div', { class: 'notice', hidden: true });
-  function notice(text) { noticeBox.textContent = text; noticeBox.hidden = !text; }
-  const statusLine = el('div', { class: 'muted' });
+  function notice(text, tone = 'warn') {
+    noticeBox.textContent = text;
+    noticeBox.hidden = !text;
+    noticeBox.className = tone === 'ok' ? 'notice notice-ok' : 'notice';
+  }
+  const statusLine = el('div', { class: 'muted tabular' });
   const views = {}, tabs = el('nav', { class: 'tabs' });
   function show(name) {
+    notice('');
     for (const [key, view] of Object.entries(views)) view.hidden = key !== name;
     for (const b of tabs.children) b.classList.toggle('selected', b.dataset.name === name);
     renderTasks();
@@ -747,9 +812,10 @@
     const b = button(title, () => show(name)); b.dataset.name = name; tabs.append(b);
     views[name] = el('div', { hidden: name !== 'tasks' });
   }
+  const panelBody = el('div', { class: 'panel-body' }, ...Object.values(views));
   panel.append(el('div', { class: 'top' },
-    el('header', { class: 'head' }, el('strong', {}, 'AutoDL 抢卡助手'), button('收起', () => { panel.hidden = true; })),
-    el('div', { class: 'muted' }, '普通容器实例 · 按量计费 · 保持本页面打开'), statusLine, noticeBox, tabs), ...Object.values(views));
+    el('header', { class: 'head' }, el('strong', {}, 'AutoDL 抢卡助手'), button('收起', () => setOpen(false))),
+    el('div', { class: 'muted' }, '普通容器 · 按量计费 · 保持页面打开'), statusLine, noticeBox, tabs), panelBody);
   root.append(style, panel, launcher);
   let logFilter = 'all', lastLogSig = '';
   const LOG_LABELS = { info: '信息', action: '动作', success: '成功', limit: '限流', warn: '警告', error: '错误' };
@@ -760,14 +826,14 @@
   const logClearBtn = button('清空日志', safeAction(async () => { await update(st => { st.logs = []; }); }));
   const logList = el('div', { class: 'log-list' });
   views.logs.append(section(null, '运行状态', null, logSummaryBody),
-    el('div', { class: 'bar' }, el('div', { class: 'log-filters' }, ...Object.values(logFilterButtons)), logClearBtn),
+    el('div', { class: 'log-toolbar' }, el('div', { class: 'log-filters' }, ...Object.values(logFilterButtons)), logClearBtn),
     logList);
   function renderLogs(s, current) {
     const now = Date.now(), logs = Array.isArray(s.logs) ? s.logs : [];
     const activeTasks = current.filter(active);
     const runnerText = !session().token ? '未登录，暂停监控' : !activeTasks.length ? '无待完成任务' : runner ? '此页面执行监控' : '等待执行轮次 / 其他页面监控';
     const cycleText = s.cycleCount ? `第 ${s.cycleCount} 轮 · 最近 ${formatClock(s.lastCycleAt)}（${s.lastCycleDurationMs || 0}ms） · 下次 ${formatClock(s.nextCycleAt)}` : '尚无监控轮次';
-    const summaryNodes = [el('div', { class: 'muted' }, `${runnerText} · ${cycleText}`)];
+    const summaryNodes = [el('div', { class: 'muted tabular' }, `${runnerText} · ${cycleText}`)];
     const limited = activeTasks.filter(t => (t.rateLimitedUntil || 0) > now);
     const errored = activeTasks.filter(t => (t.errors || 0) > 0 && (t.rateLimitedUntil || 0) <= now);
     if (limited.length) {
@@ -787,7 +853,7 @@
       const limitText = t.rateLimitCount ? ` · 限流 ${t.rateLimitCount} 次` : '';
       summaryNodes.push(el('div', { class: 'log-task' },
         el('div', { class: 'bar' }, el('strong', {}, t.name), el('span', { class: `log-badge ${badgeCls}` }, badgeText)),
-        el('div', { class: 'muted' }, `检查 ${t.checks || 0} 次 · 动作 ${t.actions || 0} 次 · 最近 ${formatClock(t.lastCheckAt)}${waitText}${limitText}`),
+        el('div', { class: 'muted tabular' }, `检查 ${t.checks || 0} 次 · 动作 ${t.actions || 0} 次 · 最近 ${formatClock(t.lastCheckAt)}${waitText}${limitText}`),
         el('div', {}, t.message || '等待首次检查')));
     }
     logSummaryBody.replaceChildren(...summaryNodes);
@@ -803,16 +869,17 @@
     lastLogSig = sig;
     const filtered = logs.filter(l => matchLogFilter(l, logFilter));
     const items = [];
-    if (!filtered.length) items.push(el('p', { class: 'muted' }, logs.length ? '当前筛选无日志' : '暂无日志'));
+    if (!filtered.length) items.push(el('p', { class: 'empty-row' }, logs.length ? '当前筛选无日志' : '暂无日志'));
     for (const l of filtered) {
       const level = LOG_LABELS[l.level] ? l.level : 'info';
       const itemCls = level === 'limit' ? 'log-item log-item-limit' : level === 'error' ? 'log-item log-item-error' : 'log-item';
+      const levelCls = ['limit', 'warn', 'error'].includes(level) ? `log-badge log-${level}` : `log-level log-${level}`;
       items.push(el('div', { class: itemCls },
         el('div', { class: 'log-head' },
-          el('span', { class: `log-badge log-${level}` }, LOG_LABELS[level]),
-          l.code ? el('span', {}, `[${l.code}]`) : null,
+          el('span', { class: levelCls }, LOG_LABELS[level]),
+          l.code ? el('span', { class: 'log-meta' }, `[${l.code}]`) : null,
           l.task ? el('strong', {}, l.task) : null,
-          el('span', {}, formatDateTime(l.at))),
+          el('span', { class: 'log-meta' }, formatDateTime(l.at))),
         el('div', { class: 'log-text' }, l.text)));
     }
     logList.replaceChildren(...items);
@@ -824,10 +891,10 @@
     launcher.textContent = `AutoDL 抢卡 · ${count} 待完成`;
     statusLine.textContent = !session().token ? '等待登录；已保存的任务继续保留' :
       `${count} 个任务待完成 · ${runner ? '此页面执行监控' : '等待执行轮次 / 其他页面监控'} · ${s.settings.intervalSeconds} 秒间隔`;
-    views.tasks.replaceChildren(el('p', { class: 'muted' }, '两种模式独立完成。创建请求发出后，取消任务不会撤回请求或关闭实例。'));
-    if (!current.length) views.tasks.append(el('p', {}, '还没有任务。选择“抢开机”或“抢新实例”开始。'));
+    views.tasks.replaceChildren(el('p', { class: 'task-note' }, '取消任务不会撤回已发送请求或关闭实例。'));
+    if (!current.length) views.tasks.append(el('p', { class: 'empty-row' }, '暂无任务'));
     for (const t of current) {
-      const card = el('article', { class: `card ${t.status === 'success' ? 'success' : ''}` });
+      const card = el('article', { class: 'card' });
       const actions = el('div', { class: 'bar' }, el('strong', {}, t.name));
       if (active(t)) actions.append(button('取消任务', safeAction(async () => {
         await update(s => { const task = s.tasks.find(x => x.id === t.id); if (active(task)) {
@@ -838,19 +905,22 @@
       else actions.append(button('移除记录', safeAction(async () => {
         await update(s => { s.tasks = s.tasks.filter(x => x.id !== t.id); s.events = s.events.filter(x => x.id !== t.id); });
       })));
-      card.append(actions, el('div', { class: 'status' }, { active: '监控中', success: '已成功', cancelled: '已取消' }[t.status]),
+      const statusCls = t.status === 'success' ? 'status status-success' : t.status === 'cancelled' ? 'status status-cancelled' : 'status';
+      card.append(actions, el('div', { class: statusCls }, { active: '监控中', success: '已成功', cancelled: '已取消' }[t.status]),
         el('div', {}, t.message || '等待首次检查'));
-      if (t.kind === 'new') card.append(el('div', { class: 'muted' },
-        `${t.config.gpus.join(' → ')} · ${t.config.gpuCount} 卡 · ${t.config.regions.map(r => r.name).join(' → ')}${t.config.minMemoryGb ? ` · 内存≥${t.config.minMemoryGb}GB` : ''}\n镜像：${t.config.image.name}`));
-      if (t.kind === 'clone') card.append(el('div', { class: 'muted' }, `原实例优先：${t.sourceUuid}${t.completedVia === 'original' ? '（已直接开机成功，未克隆）' : ''}\n克隆备用：系统盘＋数据盘 · 地区固定为源实例地区 · 原实例保留\n目标：${t.targetFilters ? `${t.targetFilters.gpus.join(' → ')} · ${t.targetFilters.gpuCount} 卡${t.targetFilters.minMemoryGb ? ` · 内存≥${t.targetFilters.minMemoryGb}GB` : ''}` : '沿用原型号和卡数'}`));
-      if (t.instanceUuid) card.append(el('div', { class: 'muted' }, `实例：${t.instanceUuid}`));
-      if (active(t) && t.intent && Date.now() - t.intent.at > 120000) card.append(button('已核对未创建，重新尝试', safeAction(async () => {
+      const meta = [];
+      if (t.kind === 'new') meta.push(`${t.config.gpus.join(' → ')} · ${t.config.gpuCount} 卡 · ${t.config.regions.map(r => r.name).join(' → ')}${t.config.minMemoryGb ? ` · 内存≥${t.config.minMemoryGb}GB` : ''}\n镜像：${t.config.image.name}`);
+      if (t.kind === 'clone') meta.push(`原实例：${t.sourceUuid}${t.completedVia === 'original' ? '（已直接开机，未克隆）' : ''}\n备用克隆：系统盘＋数据盘 · 同地区 · 原实例保留\n目标：${t.targetFilters ? `${t.targetFilters.gpus.join(' → ')} · ${t.targetFilters.gpuCount} 卡${t.targetFilters.minMemoryGb ? ` · 内存≥${t.targetFilters.minMemoryGb}GB` : ''}` : '沿用原型号和卡数'}`);
+      if (t.instanceUuid) meta.push(`实例：${t.instanceUuid}`);
+      if (meta.length) card.append(el('div', { class: 'card-meta' }, meta.join('\n')));
+      const confirms = [];
+      if (active(t) && t.intent && Date.now() - t.intent.at > 120000) confirms.push(button('已核对未创建，重新尝试', safeAction(async () => {
         if (!window.confirm(`请先到控制台核对不存在名称为 ${t.marker} 的实例和正在创建的实例。确认后重新发送创建请求？`)) return;
         await update(s => { const task = s.tasks.find(x => x.id === t.id); if (active(task)) {
           task.intent = null; task.nextAt = 0; task.message = '你已核对未创建，继续抢卡';
         } });
       })));
-      if (active(t) && t.sourceStartIntent && Date.now() - t.sourceStartIntent.at > 120000) card.append(button('已核对原实例未启动，允许转克隆', safeAction(async () => {
+      if (active(t) && t.sourceStartIntent && Date.now() - t.sourceStartIntent.at > 120000) confirms.push(button('已核对原实例未启动，允许转克隆', safeAction(async () => {
         if (!window.confirm(`请先到控制台核对原实例 ${t.sourceUuid} 处于关机状态且未在启动中。确认后允许转入备用克隆？`)) return;
         await update(s => { const task = s.tasks.find(x => x.id === t.id); if (active(task)) {
           task.sourceStartIntent = null; task.sourceRetryAfter = Date.now() + s.settings.intervalSeconds * 1000;
@@ -858,6 +928,7 @@
           pushLog(s, 'warn', '用户已核对原实例未启动，解除等待并允许转入备用克隆', { task: task.name });
         } });
       })));
+      if (confirms.length) card.append(el('div', { class: 'card-actions' }, ...confirms));
       const event = s.events.find(e => e.id === t.id);
       if (event?.error) card.append(el('div', { class: 'muted' }, `${event.error}；通知稍后重试`));
       views.tasks.append(card);
@@ -884,7 +955,7 @@
     }, delay));
   }
   let regionsLoaded = false, instancesGeneration = 0;
-  const instanceList = el('div'), selectedInstances = new Map();
+  const instanceList = el('div', { class: 'instance-list' }, el('p', { class: 'empty-row' }, '正在加载实例…')), selectedInstances = new Map();
   async function loadInstances() {
     const generation = ++instancesGeneration, account = session().account;
     const rows = await api.instances(account);
@@ -903,41 +974,41 @@
           el('span', { class: `state-badge state-${display.tone}` }, display.status),
           el('span', {}, `${display.gpu} · ${display.count} 卡`), display.mode ? el('span', { class: 'muted' }, display.mode) : null))));
     }
-    if (!rows.length) instanceList.append(el('p', {}, '当前账号没有普通容器实例'));
+    if (!rows.length) instanceList.append(el('p', { class: 'empty-row' }, '当前账号没有普通容器实例'));
     refreshCloneEditor();
   }
-  const clonePanel = el('div');
-  views.existing.append(section(null, '选择已有实例', '可多选目标，每个实例都需要成功。',
-    instanceList),
-    section(null, '开始抢开机', '优先监控原实例：本机能开就直接开（无卡模式先关机）；本机卡数不足或明确开机失败时，才使用同地区克隆备用路径（含系统盘与数据盘）。任一路径成功后任务结束。',
-    clonePanel,
-    button('启动所选实例抢卡', safeAction(async () => {
-      if (!selectedInstances.size) throw new Error('请先选择实例');
-      const account = session().account;
-      if (!account) throw new Error('请先登录 AutoDL');
-      const rows = [...selectedInstances.values()];
-      const targetFilters = readCloneFilters();
-      await update(s => { for (const r of rows) {
-        if (s.tasks.some(t => t.account === account && active(t) && (t.sourceUuid || t.instanceUuid) === r.uuid)) continue;
-        const id = uid(), name = `本机优先：${r.name || r.uuid}`;
-        s.tasks.push({ id, kind: 'clone', name, account, sourceUuid: r.uuid, marker: `ADLH-${id}`, targetFilters,
-          status: 'active', createdAt: Date.now(), message: '等待原实例开机或克隆（含数据盘）', nextAt: 0 });
-        pushLog(s, 'info', '已创建任务，开始监控（原实例优先，备用克隆）', { task: name });
-      } });
-      enableSound().catch(() => {}); show('tasks'); loop();
-    }), 'primary')));
+  const clonePanel = el('section', { class: 'section clone-filter-editor' });
+  const startExistingButton = button('启动所选实例抢卡', safeAction(async () => {
+    if (!selectedInstances.size) throw new Error('请先选择实例');
+    const account = session().account;
+    if (!account) throw new Error('请先登录 AutoDL');
+    const rows = [...selectedInstances.values()];
+    const targetFilters = readCloneFilters();
+    await update(s => { for (const r of rows) {
+      if (s.tasks.some(t => t.account === account && active(t) && (t.sourceUuid || t.instanceUuid) === r.uuid)) continue;
+      const id = uid(), name = `本机优先：${r.name || r.uuid}`;
+      s.tasks.push({ id, kind: 'clone', name, account, sourceUuid: r.uuid, marker: `ADLH-${id}`, targetFilters,
+        status: 'active', createdAt: Date.now(), message: '等待原实例开机或克隆（含数据盘）', nextAt: 0 });
+      pushLog(s, 'info', '已创建任务，开始监控（原实例优先，备用克隆）', { task: name });
+    } });
+    enableSound().catch(() => {}); show('tasks'); loop();
+  }), 'primary');
+  views.existing.append(section(null, '选择已有实例', null, instanceList), clonePanel);
 
   function orderedPicker(title, onChange = () => {}) {
-    const selected = [], available = el('div', { class: 'picks' }), ordered = el('div'); let options = [];
+    const selected = [], available = el('div', { class: 'picks' }), ordered = el('div', { class: 'ordered-list' }); let options = [];
     function render() {
       available.replaceChildren(...options.map(o => button(o.name, () => {
         const i = selected.findIndex(x => x.id === o.id);
         if (i >= 0) selected.splice(i, 1); else selected.push(o);
         render(); onChange();
       }, selected.some(x => x.id === o.id) ? 'selected' : '')));
-      ordered.replaceChildren(...selected.map((o, i) => el('div', { class: 'ordered' }, el('span', {}, `${i + 1}. ${o.name}`),
-        button('↑', () => { if (i > 0) { [selected[i - 1], selected[i]] = [selected[i], selected[i - 1]]; render(); } }),
-        button('↓', () => { if (i < selected.length - 1) { [selected[i + 1], selected[i]] = [selected[i], selected[i + 1]]; render(); } }))));
+      ordered.replaceChildren(...selected.map((o, i) => {
+        const up = button('↑', () => { if (i > 0) { [selected[i - 1], selected[i]] = [selected[i], selected[i - 1]]; render(); } });
+        const down = button('↓', () => { if (i < selected.length - 1) { [selected[i + 1], selected[i]] = [selected[i], selected[i + 1]]; render(); } });
+        up.setAttribute('aria-label', '上移'); down.setAttribute('aria-label', '下移');
+        return el('div', { class: 'ordered' }, el('span', {}, `${i + 1}. ${o.name}`), up, down);
+      }));
     }
     return { node: el('div', {}, el('div', { class: 'picker-title' }, title), available, ordered), get: () => clone(selected),
       setOptions(list, defaultIds = null) {
@@ -988,7 +1059,7 @@
         minimum.replaceChildren(el('option', { value: '' }, versions.length ? '请选择最低驱动版本' : '没有可用的驱动版本'),
           ...versions.map(v => el('option', { value: v }, v)));
         renderExact();
-        hint.textContent = versions.length ? `读取到 ${versions.length} 个已有版本，包含当前无空闲卡主机的驱动。指定版本可多选。` : '未读到有效驱动版本，可保持“不限制”或稍后重试。';
+        hint.textContent = versions.length ? `已加载 ${versions.length} 个版本（含无卡主机）` : '未读到有效驱动版本，可保持“不限制”或稍后重试。';
       } catch (error) {
         if (currentGen !== generation || account !== session().account) return;
         hint.textContent = '驱动读取失败，请重试。'; throw error;
@@ -1002,18 +1073,18 @@
     };
   }
   let refreshNewForm = () => {};
-  const newDriver = createDriverFilter('显卡驱动筛选', '最低驱动版本', '选择 GPU 后自动加载已有驱动版本。', () => refreshNewForm());
-  const gpuPicker = orderedPicker('可选 GPU 型号 · 多选，↑↓调整优先级', () => {
+  const newDriver = createDriverFilter('显卡驱动筛选', '最低驱动版本', '选择 GPU 后自动加载驱动版本', () => refreshNewForm());
+  const gpuPicker = orderedPicker('GPU 型号（↑↓调优先级）', () => {
     resetImages('选择 GPU 后自动加载镜像'); cancelAuto('drivers'); newDriver.reset(); refreshNewForm();
     if (gpuPicker.get().length) {
       autoLoad('drivers', () => newDriver.load(gpuPicker.get().map(g => g.name), regionPicker.get()));
       autoLoad('images', loadImages);
     }
   });
-  const regionPicker = orderedPicker('可选地区 · 多选，↑↓调整地区优先级', () => {
+  const regionPicker = orderedPicker('地区（↑↓调优先级）', () => {
     gpuQueryGeneration++; gpuPicker.setOptions([]);
     cancelAuto('gpus');
-    gpuHint.textContent = regionPicker.get().length ? '正在加载所选地区的 GPU…' : '请先选择地区。';
+    gpuHint.textContent = regionPicker.get().length ? '正在加载所选地区的 GPU…' : '请先选择地区';
     refreshNewForm();
     if (regionPicker.get().length) autoLoad('gpus', loadRegionGpus);
   });
@@ -1025,7 +1096,7 @@
   const imageType = el('select', {}, el('option', { value: 'base' }, '官方基础镜像'), el('option', { value: 'private' }, '我的私有镜像'));
   const imageSelect = el('select', {}, el('option', { value: '' }, '选择 GPU 后自动加载镜像'));
   let images = [], imageQueryGeneration = 0, gpuQueryGeneration = 0;
-  const gpuHint = el('p', { class: 'muted' }, '请先选择地区。');
+  const gpuHint = el('p', { class: 'muted' }, '请先选择地区');
   function resetImages(text) {
     cancelAuto('images');
     imageQueryGeneration++; images = [];
@@ -1053,7 +1124,7 @@
       if (generation !== gpuQueryGeneration || account !== session().account) return;
       const options = regionalGpuOptions(regional, catalog);
       gpuPicker.setOptions(options);
-      gpuHint.textContent = options.length ? `所选地区共有 ${options.length} 种 GPU 可选，暂时无空闲卡的型号也可以监控。` : '这些地区没有可选 GPU，请更换地区。';
+      gpuHint.textContent = options.length ? `可选 ${options.length} 种 GPU（含无卡型号）` : '所选地区无可用 GPU，请更换地区';
     } catch (error) {
       if (generation !== gpuQueryGeneration || account !== session().account) return;
       gpuHint.textContent = 'GPU 读取失败，请重试。'; throw error;
@@ -1076,7 +1147,7 @@
     refreshNewForm();
   }
   const filtersFields = el('fieldset', {}, el('div', { class: 'grid' }, label('每个实例 GPU 数量', gpuCount), label('实例最低内存（GB，0 不限制）', minMemory)),
-    el('p', { class: 'muted' }, '内存按每张 GPU 分配的容量 × 所选卡数计算，筛选实例总内存。'),
+    el('p', { class: 'muted' }, '按每卡内存 × 卡数筛选总内存'),
     ...newDriver.nodes,
     el('div', { class: 'grid' }, label('主机可扩容容量至少（GB）', minExpand), label('实际额外扩容（GB，0 使用基础盘）', expand)));
   const imageFields = el('fieldset', {}, label('镜像来源', imageType), label('使用的镜像', imageSelect));
@@ -1102,25 +1173,24 @@
     filtersFields.disabled = !hasGpu; imageFields.disabled = !hasGpu;
     startNewButton.disabled = !hasGpu || !imageSelect.value;
   };
-  views.new.append(el('p', { class: 'muted' }, '每个任务创建一个实例，可添加多个独立任务。按步骤配置；抢卡时仍优先 GPU 型号，再按地区排序。'),
-    section(1, '选择地区', '地区自动加载，选择需要监控的机房。', regionPicker.node),
-    section(2, '选择 GPU', '只展示所选地区中存在的型号。', gpuHint, gpuPicker.node),
-    section(3, '设置筛选条件', '选择 GPU 后，可设置卡数、内存、显卡驱动和磁盘容量。', filtersFields),
-    section(4, '选择镜像', '支持官方基础镜像和自己的私有镜像。', imageFields),
-    section(5, '创建监控任务', '配置完成后自动监控，抢到一个实例即完成此任务。', label('任务名称', taskName),
+  views.new.append(el('p', { class: 'tab-note' }, '优先 GPU 型号，其次地区。'),
+    section(1, '选择地区', null, regionPicker.node),
+    section(2, '选择 GPU', null, gpuHint, gpuPicker.node),
+    section(3, '设置筛选条件', null, filtersFields),
+    section(4, '选择镜像', null, imageFields),
+    section(5, '创建监控任务', null, label('任务名称', taskName),
       el('div', { class: 'section-footer' }, startNewButton)));
   refreshNewForm();
 
   // 克隆目标与新实例使用相同筛选结构；地区和镜像固定由源实例提供。
-  clonePanel.className = 'clone-filter-editor';
   let cloneScopeKey = '', cloneScopeGeneration = 0, cloneRegions = [], cloneScopeReady = false;
-  const cloneScopeHint = el('p', { class: 'muted' }, '先选择源实例，自动加载其地区的 GPU。');
+  const cloneScopeHint = el('p', { class: 'muted' }, '请先选择源实例');
   const cloneCount = input('number', 1, { min: 1, step: 1 });
   const cloneMemory = input('number', 0, { min: 0, step: 'any' });
   const cloneMinExpand = input('number', 0, { min: 0, step: 1 });
   const cloneExpand = input('number', 0, { min: 0, step: 1 });
-  const cloneDriver = createDriverFilter('克隆显卡驱动筛选', '克隆最低驱动版本', '选择目标 GPU 后自动加载已有驱动。');
-  const cloneGpuPicker = orderedPicker('目标 GPU · 多选，↑↓调整优先级', () => {
+  const cloneDriver = createDriverFilter('克隆显卡驱动筛选', '克隆最低驱动版本', '选择目标 GPU 后自动加载驱动版本');
+  const cloneGpuPicker = orderedPicker('目标 GPU（↑↓调优先级）', () => {
     cancelAuto('clone-drivers'); cloneDriver.reset();
     if (cloneGpuPicker.get().length && cloneScopeReady) {
       autoLoad('clone-drivers', () => cloneDriver.load(cloneGpuPicker.get().map(g => g.name), cloneRegions));
@@ -1133,8 +1203,8 @@
     cloneScopeKey = key; cloneScopeGeneration++; cloneScopeReady = false;
     cancelAuto('clone-gpus'); cloneGpuPicker.setOptions([]); cloneRegions = [];
     cloneMinExpand.value = '0'; cloneExpand.value = '0';
-    if (!rows.length) { cloneScopeHint.textContent = '请先选择源实例，地区固定为源实例地区。'; return; }
-    cloneScopeHint.textContent = '正在自动加载源实例地区的 GPU…';
+    if (!rows.length) { cloneScopeHint.textContent = '请先选择源实例，地区固定为源实例地区'; return; }
+    cloneScopeHint.textContent = '正在加载源实例地区的 GPU…';
     autoLoad('clone-gpus', loadCloneGpus);
   }
   async function loadCloneGpus() {
@@ -1158,7 +1228,7 @@
     cloneMinExpand.value = String(defaults.minExpandGb);
     cloneExpand.value = String(defaults.expandGb);
     cloneGpuPicker.setOptions(options, defaults.gpuIds);
-    cloneScopeHint.textContent = `地区固定：${uniqueRegions.map(r => r.name).join('、')}。${common.length > 1 ? '仅列出各源地区共同支持的卡型；每个任务在自己的源地区克隆。' : '可选择该地区的其他卡型，暂时无空闲卡的型号也能监控。'}`;
+    cloneScopeHint.textContent = `固定地区：${uniqueRegions.map(r => r.name).join('、')}${common.length > 1 ? '（仅列共同卡型，各任务按源地区克隆）' : ''}`;
   }
   function readCloneFilters() {
     if (!cloneScopeReady) throw new Error('请等待克隆目标卡型加载完成');
@@ -1167,13 +1237,16 @@
       minExpandGb: Number(cloneMinExpand.value), expandGb: Number(cloneExpand.value), minMemoryGb: Number(cloneMemory.value) };
     validateNew({ ...c, regions: cloneRegions, image: { uuid: 'source-instance' } }); return c;
   }
-  clonePanel.append(section(null, '备用克隆目标筛选', '优先按原配置开启原实例；以下条件仅用于本机无法开机时的克隆备用路径。可更换卡型和卡数，地区及系统盘固定。',
+  clonePanel.append(
+    el('h3', { class: 'section-title' }, '备用克隆目标'),
+    el('p', { class: 'muted' }, '优先原实例；无卡或失败时同地区克隆（含数据盘），原实例保留。'),
     cloneScopeHint, cloneGpuPicker.node,
     el('div', { class: 'grid' }, label('克隆 GPU 数量', cloneCount), label('克隆实例最低内存（GB，0 不限制）', cloneMemory)),
-    el('p', { class: 'muted' }, '按每张 GPU 分配的内存 × 目标卡数筛选实例总内存。'),
+    el('p', { class: 'muted' }, '按每卡内存 × 目标卡数筛选总内存'),
     ...cloneDriver.nodes,
     el('div', { class: 'grid' }, label('克隆主机可扩容容量至少（GB）', cloneMinExpand), label('克隆实际额外扩容（GB）', cloneExpand)),
-    el('p', { class: 'muted' }, '始终复制系统盘和数据盘。若所选扩容小于完整复制所需容量，会自动提高目标盘容量。')));
+    el('p', { class: 'muted' }, '扩容不足源盘时自动补足。'),
+    el('div', { class: 'section-footer' }, startExistingButton));
 
   const settings = read().settings;
   const interval = input('number', settings.intervalSeconds, { min: 1, step: 1 });
@@ -1181,22 +1254,22 @@
   const desktop = input('checkbox', '', { checked: settings.desktop });
   const server = input('checkbox', '', { checked: settings.serverChan });
   const sendKey = input('password', settings.sendKey, { placeholder: '可选，填写 Server酱 SendKey', autocomplete: 'off' });
-  views.settings.append(section(null, '监控频率', '所有任务共用一个检查间隔。', label('全局检查间隔（秒，最小 1，默认 10）', interval)),
-    section(null, '本地提醒', '首次点击“测试提醒”解锁声音；浏览器可能限制后台定时器和声音。',
+  views.settings.append(section(null, '监控频率', null, label('全局检查间隔（秒，最小 1，默认 10）', interval)),
+    section(null, '本地提醒', '首次点击“测试提醒”解锁声音。',
       el('label', { class: 'check' }, sound, '提示音'), el('label', { class: 'check' }, desktop, '浏览器桌面通知')),
-    section(null, '微信通知 · 可选', 'SendKey 只保存在本机油猴存储中。请到 Server酱后台绑定微信推送渠道。',
+    section(null, '微信通知（可选）', 'SendKey 仅存本地油猴存储。',
       el('label', { class: 'check' }, server, '启用 Server酱微信通知（可选）'), label('Server酱 SendKey', sendKey)),
-    el('div', { class: 'bar' },
+    el('div', { class: 'action-bar' },
     button('保存设置', safeAction(async () => {
       const n = Number(interval.value); if (!Number.isInteger(n) || n < 1) throw new Error('检查间隔应为至少 1 秒的整数');
       if (server.checked) serverChanUrl(sendKey.value.trim());
       await update(s => { s.settings = { intervalSeconds: n, sound: sound.checked, desktop: desktop.checked,
-        serverChan: server.checked, sendKey: sendKey.value.trim() }; }); notice('设置已保存');
+        serverChan: server.checked, sendKey: sendKey.value.trim() }; }); notice('设置已保存', 'ok');
     }), 'primary'), button('测试提醒', safeAction(async () => {
       if (sound.checked) await beep();
       if (desktop.checked) GM_notification({ title: 'AutoDL 抢卡助手', text: '测试提醒：通知已启用', timeout: 8000 });
       if (server.checked) await sendServer(sendKey.value.trim(), 'AutoDL 抢卡助手测试', 'Server酱可选通知已连接');
-      notice('测试提醒已发送');
+      notice('测试提醒已发送', 'ok');
     }))));
   show('tasks'); loop();
   if (session().token) { autoLoad('regions', loadRegions, 0); autoLoad('instances', loadInstances, 0); }
