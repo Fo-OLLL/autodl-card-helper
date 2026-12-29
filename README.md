@@ -1,4 +1,4 @@
-# AutoDL 抢卡助手 v0.3.8
+# AutoDL 抢卡助手 v0.3.9
 
 可直接安装的 Tampermonkey 油猴脚本，用于 AutoDL **普通容器实例**。使用当前网页登录状态，不需要填写开发者 Token。
 
