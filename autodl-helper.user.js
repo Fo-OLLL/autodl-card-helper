@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AutoDL 抢卡助手
 // @namespace    autodl-card-helper
-// @version      0.3.6
+// @version      0.3.7
 // @homepageURL  https://github.com/hysltway/autodl-card-helper
 // @supportURL   https://github.com/hysltway/autodl-card-helper/issues
 // @updateURL    https://raw.githubusercontent.com/hysltway/autodl-card-helper/main/autodl-helper.user.js
@@ -121,9 +121,9 @@
     }
     return true;
   }
-  function sortMachines(rows, c) {
+  function sortMachines(rows, c, filtered = false) {
     const rank = m => [c.gpus.indexOf(m.gpu_name), c.regions.findIndex(r => r.signs.includes(m.region_sign))];
-    return rows.filter(m => matchesMachine(m, c)).sort((a, b) => {
+    return (filtered ? [...rows] : rows.filter(m => matchesMachine(m, c))).sort((a, b) => {
       const x = rank(a), y = rank(b);
       return x[0] - y[0] || x[1] - y[1] || String(a.machine_id).localeCompare(String(b.machine_id));
     });
@@ -149,7 +149,8 @@
     const machine = snapshot.machine_info_snapshot, image = snapshot.image;
     const region = groupRegions(regions).find(r => r.signs.includes(source.region_sign));
     const gpu = machine?.gpu_name || source.snapshot_gpu_alias_name;
-    const extra = Number(snapshot.expand_data_disk_size ?? source.expand_data_disk_size);
+    const rawExtra = snapshot.expand_data_disk_size ?? source.expand_data_disk_size;
+    const extra = rawExtra === '' || rawExtra == null ? NaN : Number(rawExtra);
     const base = Number(machine?.max_instance_disk_size);
     if (!region || !gpu || !image || !Number.isInteger(source.req_gpu_amount) || source.req_gpu_amount < 1 ||
       !Number.isFinite(extra) || extra < 0 || !Number.isFinite(base) || base <= 0) {
@@ -265,15 +266,16 @@
       } finally { clearTimeout(timer); }
     }
     async pages(path, body, account) {
+      const shortPath = path.split('?')[0];
       let page = 1, result = [];
       while (true) {
         const data = await this.call(path, { ...body, page_index: page, page_size: 90 }, account);
-        if (!data || !Array.isArray(data.list)) throw new ApiError('列表接口结构发生变化，等待适配', 'SchemaChanged');
+        if (!data || !Array.isArray(data.list)) throw new ApiError('列表接口结构发生变化，等待适配', 'SchemaChanged', false, { path: shortPath });
         result.push(...data.list);
         const size = Number(data.page_size) || 90;
         if (data.list.length === 0 || (data.result_total != null ? result.length >= Number(data.result_total) : data.list.length < size)) return result;
         page++;
-        if (page > 1000) throw new ApiError('列表分页异常，任务保留', 'SchemaChanged');
+        if (page > 1000) throw new ApiError('列表分页异常，任务保留', 'SchemaChanged', false, { path: shortPath });
       }
     }
     instances(account) { return this.pages('/api/v1/instance', { status: [], charge_type: [], name: '', sub_name: '' }, account); }
@@ -298,10 +300,18 @@
     async patch(id, fn) {
       return this.update(s => { const task = s.tasks.find(t => t.id === id); if (task && active(task)) return fn(task, s); });
     }
+    async runAction(id, type, fn) {
+      if (!await this.patch(id, t => { t.lastAction = { type, at: this.now() }; return true; })) return false;
+      try { await fn(); return true; }
+      catch (error) {
+        if (!error.uncertain) await this.patch(id, t => { if (t.lastAction?.type === type) t.lastAction = null; });
+        throw error;
+      }
+    }
     markHealthy(t, s) {
       if (t.errors > 0) {
         pushLog(s, 'info', `检查已恢复正常（此前连续失败 ${t.errors} 次）`, { task: t.name }, this.now());
-        t.errors = 0; t.lastError = ''; t.lastErrorCode = ''; t.rateLimitedUntil = 0;
+        t.errors = 0; t.lastErrorCode = ''; t.rateLimitedUntil = 0;
       }
     }
     async message(id, text, opts = {}) {
@@ -347,7 +357,11 @@
           });
           return false;
         }
-        await this.message(task.id, '原实例开机请求待确认，优先等待其结果，暂不克隆', { logKey: 'orig-intent-wait', checked: true }); return true;
+        const staleShutdown = !task.sourceStartIntent.observedStarting && shutdownStates.has(source.status) && this.now() - task.sourceStartIntent.at > 120000;
+        await this.message(task.id, staleShutdown
+          ? '原实例开机请求已超 2 分钟仍为关机态，请在任务卡核对未启动后再允许转克隆'
+          : '原实例开机请求待确认，优先等待其结果，暂不克隆',
+          { logKey: staleShutdown ? 'orig-intent-stale' : 'orig-intent-wait', checked: true }); return true;
       }
       if (!(source.status === 'running' && source.start_mode === 'non_gpu') && !shutdownStates.has(source.status)) {
         await this.message(task.id, `优先等待原实例状态变化（${source.status}），暂不克隆`, { logKey: `orig-status-${source.status}`, checked: true }); return true;
@@ -367,8 +381,7 @@
         if (task.lastAction?.type === 'off' && this.now() - task.lastAction.at < 60000) {
           await this.message(task.id, '原主机有卡，等待无卡实例关机后优先开机', { logKey: 'orig-off-wait', checked: true }); return true;
         }
-        if (!await this.patch(task.id, t => { t.lastAction = { type: 'off', at: this.now() }; return true; })) return true;
-        await this.api.powerOff(source.uuid, task.account);
+        if (!await this.runAction(task.id, 'off', () => this.api.powerOff(source.uuid, task.account))) return true;
         await this.message(task.id, `原主机空闲 ${machine.gpu_idle_num} / 需 ${source.req_gpu_amount} 张，已请求关机准备优先开机 (${source.uuid})`, { level: 'action', action: true, checked: true }); return true;
       }
       if (!await this.patch(task.id, t => { t.sourceStartIntent = { at: this.now(), observedStarting: false }; return true; })) return true;
@@ -422,10 +435,11 @@
               if (!active(t)) return;
             }
             const inventory = await this.api.machines(t.config, t.account);
+            const sourceMachineId = rows.find(r => r.uuid === t.sourceUuid)?.machine_id;
             const machines = t.kind === 'clone' ? sortMachines(inventory.filter(m => {
               const c = cloneTargetConfig(t.config, m);
-              return c && m.machine_id !== rows.find(r => r.uuid === t.sourceUuid)?.machine_id && matchesMachine(m, c);
-            }), t.config) : sortMachines(inventory, t.config);
+              return c && m.machine_id !== sourceMachineId && matchesMachine(m, c);
+            }), t.config, true) : sortMachines(inventory, t.config);
             if (!machines.length) {
               const detail = `${ctx.origHint ? `${ctx.origHint}；` : ''}目标库存返回 ${inventory.length} 台，符合条件 0 台`;
               await this.message(id, `${source?.status === 'running' ? '保持源实例运行，等待符合筛选的空闲 GPU 后再关机克隆' : '等待符合条件的空闲 GPU'}（${detail}）`,
@@ -439,8 +453,7 @@
             if (source && !shutdownStates.has(source.status)) {
               const first = machines[0];
               if (!t.lastAction || this.now() - t.lastAction.at >= 60000) {
-                if (!await this.patch(id, t => { t.lastAction = { type: 'off', at: this.now() }; return true; })) return;
-                await this.api.powerOff(source.uuid, t.account);
+                if (!await this.runAction(id, 'off', () => this.api.powerOff(source.uuid, t.account))) return;
                 await this.message(id, `发现 ${machines.length} 台符合条件主机（首选 ${first.gpu_name} / ${first.machine_id}），已请求关机源实例 (${source.uuid})`, { level: 'action', action: true, checked: true }); return;
               }
               await this.message(id, `发现 ${machines.length} 台符合条件主机，等待源实例关机后克隆`, { logKey: 'clone-wait-off', checked: true }); return;
@@ -485,8 +498,7 @@
           if (t.lastAction?.type === 'retryClone' && this.now() - t.lastAction.at < 60000) {
             await this.message(id, '重试克隆冷却中，等待响应', { logKey: 'retry-clone-wait', checked: true }); return;
           }
-          if (!await this.patch(id, t => { t.lastAction = { type: 'retryClone', at: this.now() }; return true; })) return;
-          await this.api.retryClone(row.uuid, t.account);
+          if (!await this.runAction(id, 'retryClone', () => this.api.retryClone(row.uuid, t.account))) return;
           await this.message(id, `已请求重试原克隆实例 (${row.uuid})，不重复创建`, { level: 'action', action: true, checked: true }); return;
         }
         if (isGpuRunning(row)) {
@@ -510,22 +522,19 @@
               : `原主机空闲 ${machine?.gpu_idle_num ?? '?'} / 需 ${row.req_gpu_amount} 张`;
             await this.message(id, `保持无卡模式运行，等待原主机库存（${reason}）`, { logKey: 'non-gpu-wait', checked: true }); return;
           }
-          if (!await this.patch(id, t => { t.lastAction = { type: 'off', at: this.now() }; return true; })) return;
-          await this.api.powerOff(row.uuid, t.account);
+          if (!await this.runAction(id, 'off', () => this.api.powerOff(row.uuid, t.account))) return;
           await this.message(id, `原主机空闲 ${machine.gpu_idle_num} / 需 ${row.req_gpu_amount} 张，已请求无卡关机准备抢卡`, { level: 'action', action: true, checked: true });
         } else if (shutdownStates.has(row.status)) {
           if (t.lastAction?.type === 'on' && this.now() - t.lastAction.at < 30000) {
             await this.message(id, '等待开机结果', { logKey: 'power-on-wait', checked: true }); return;
           }
-          if (!await this.patch(id, t => { t.lastAction = { type: 'on', at: this.now() }; return true; })) return;
-          await this.api.powerOn(row.uuid, t.account);
+          if (!await this.runAction(id, 'on', () => this.api.powerOn(row.uuid, t.account))) return;
           await this.message(id, `已发送 GPU 开机请求 (${row.uuid})，等待 GPU 运行`, { level: 'action', action: true, checked: true });
         } else if (['new', 'clone'].includes(t.kind) && ['create_failed', 're_init_failed'].includes(row.status)) {
           if (t.lastAction?.type === 'init' && this.now() - t.lastAction.at < 60000) {
             await this.message(id, '重试初始化冷却中，等待响应', { logKey: 'init-wait', checked: true }); return;
           }
-          if (!await this.patch(id, t => { t.lastAction = { type: 'init', at: this.now() }; return true; })) return;
-          await this.api.init(row.uuid, t.account);
+          if (!await this.runAction(id, 'init', () => this.api.init(row.uuid, t.account))) return;
           await this.message(id, `已请求重试初始化原实例 (${row.uuid})`, { level: 'action', action: true, checked: true });
         } else {
           await this.message(id, `等待实例状态变化：${row.status} / ${row.start_mode || '模式未知'}`, { logKey: `state-${row.status}-${row.start_mode || ''}`, checked: true });
@@ -540,7 +549,6 @@
           const waitMs = Math.max(backoff, error.retryAfterMs || 0);
           t.nextAt = now + waitMs;
           t.lastErrorCode = error.code || 'Error';
-          t.lastErrorAt = now;
           if (error.rateLimited) {
             t.rateLimitedUntil = t.nextAt;
             t.rateLimitCount = (t.rateLimitCount || 0) + 1;
@@ -548,7 +556,6 @@
           const raw = error.message || '发生异常，稍后重试';
           const detail = `${raw}${error.path ? ` [${error.path}]` : ''}${error.uncertain ? '（结果不确定，暂不重复提交）' : ''}；连续失败 ${t.errors} 次，${Math.ceil(waitMs / 1000)} 秒后重试（${formatClock(t.nextAt)}）`;
           t.message = `${raw}；${Math.ceil(waitMs / 1000)} 秒后重试`;
-          t.lastError = detail;
           t.lastLogKey = `err-${error.code || 'Error'}`; t.lastLogAt = now;
           pushLog(s, error.rateLimited ? 'limit' : 'error', detail, { task: t.name, code: error.code || 'Error' }, now);
         });
@@ -579,7 +586,7 @@
     module.exports = { Api, ApiError, Engine, fresh, compareVersion, matchesMachine, sortMachines, createPayload,
       cloneSourceConfig, cloneTargetConfig, cloneDefaults, clonePayload, cloneDataReady, applyCloneFilters, hasEnoughGpu,
       groupRegions, regionalGpuOptions, availableDrivers, instanceDisplay, flattenImages, isGpuRunning,
-      parseRetryAfter, isRateLimit, serverChanUrl, validateNew }; return;
+      parseRetryAfter, isRateLimit, pushLog, serverChanUrl, validateNew }; return;
   }
   if (window.top !== window.self || document.getElementById('autodl-helper-host')) return;
   function session() {
@@ -712,8 +719,8 @@
     .muted{color:#61728c;font-size:12px;white-space:pre-line}.notice{background:#fff3d9;border-radius:7px;padding:8px;margin:10px 0;white-space:pre-wrap}
     .card{border:1px solid #e0e7f0;border-radius:10px;padding:12px;margin:10px 0;overflow-wrap:anywhere}.success{border-color:#8cca9f;background:#f2fcf5}
     label{display:flex;flex-direction:column;gap:4px;margin:10px 0}input,select{width:100%;border:1px solid #cdd8e6;border-radius:7px;padding:7px;background:white;color:#24334a}input[type=checkbox]{width:auto;margin:0 6px 0 0}
-    .check{display:flex;flex-direction:row;align-items:center;margin:8px 0}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.picks{display:flex;gap:6px;flex-wrap:wrap;max-height:155px;overflow:auto}.ordered{margin:6px 0;display:flex;gap:6px;align-items:center}.ordered span{flex:1}.row{display:flex;align-items:center;gap:7px}.row input{flex:1}
-    .status{font-size:12px;color:#225bd6}.log{font:12px/1.7 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}hr{border:0;border-top:1px solid #e2e9f2;margin:16px 0}[hidden]{display:none!important}
+    .check{display:flex;flex-direction:row;align-items:center;margin:8px 0}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.picks{display:flex;gap:6px;flex-wrap:wrap;max-height:155px;overflow:auto}.ordered{margin:6px 0;display:flex;gap:6px;align-items:center}.ordered span{flex:1}
+    .status{font-size:12px;color:#225bd6}[hidden]{display:none!important}
     .top{position:sticky;top:-18px;z-index:2;background:#fff;margin:-18px -18px 10px;padding:18px 18px 0;border-bottom:1px solid #e2e9f2}
     .section{background:#f5f8fc;border:1px solid #e1e8f2;border-radius:12px;padding:14px;margin:12px 0;min-width:0}
     .section-title{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:650;margin:0 0 7px}.step{display:inline-flex;align-items:center;justify-content:center;width:23px;height:23px;flex:none;border-radius:7px;background:#e4edff;color:#225bd6;font-size:12px}
@@ -791,7 +798,7 @@
       btn.classList.toggle('selected', logFilter === key);
     }
     logClearBtn.disabled = !logs.length;
-    const sig = `${logFilter}|${logs.length}|${logs[0]?.at || 0}|${logs[0]?.text || ''}`;
+    const sig = `${logFilter}|${logs.length}|${logs[0]?.at || 0}|${logs[0]?.task || ''}|${logs[0]?.code || ''}|${logs[0]?.text || ''}`;
     if (sig === lastLogSig) return;
     lastLogSig = sig;
     const filtered = logs.filter(l => matchLogFilter(l, logFilter));
@@ -843,6 +850,14 @@
           task.intent = null; task.nextAt = 0; task.message = '你已核对未创建，继续抢卡';
         } });
       })));
+      if (active(t) && t.sourceStartIntent && Date.now() - t.sourceStartIntent.at > 120000) card.append(button('已核对原实例未启动，允许转克隆', safeAction(async () => {
+        if (!window.confirm(`请先到控制台核对原实例 ${t.sourceUuid} 处于关机状态且未在启动中。确认后允许转入备用克隆？`)) return;
+        await update(s => { const task = s.tasks.find(x => x.id === t.id); if (active(task)) {
+          task.sourceStartIntent = null; task.sourceRetryAfter = Date.now() + s.settings.intervalSeconds * 1000;
+          task.nextAt = 0; task.message = '你已核对原实例未启动，允许转入备用克隆';
+          pushLog(s, 'warn', '用户已核对原实例未启动，解除等待并允许转入备用克隆', { task: task.name });
+        } });
+      })));
       const event = s.events.find(e => e.id === t.id);
       if (event?.error) card.append(el('div', { class: 'muted' }, `${event.error}；通知稍后重试`));
       views.tasks.append(card);
@@ -862,7 +877,9 @@
       autoTimers.delete(key);
       try { await fn(); } catch (error) {
         notice(error.message);
-        if (error instanceof ApiError && session().token && !['AccountChanged', 'SchemaChanged'].includes(error.code)) autoLoad(key, fn, 10000);
+        if (error instanceof ApiError && session().token && !['AccountChanged', 'SchemaChanged', 'AuthorizeFailed'].includes(error.code)) {
+          autoLoad(key, fn, Math.max(10000, error.retryAfterMs || 0));
+        }
       }
     }, delay));
   }
@@ -931,9 +948,67 @@
         selected.splice(0, selected.length, ...refreshed); render(); onChange();
       } };
   }
+  function createDriverFilter(modeLabel, minLabel, idleHint, onRefresh = () => {}) {
+    const mode = el('select', {}, el('option', { value: 'any' }, '不限制'),
+      el('option', { value: 'minimum' }, '最低版本'), el('option', { value: 'exact' }, '指定版本'));
+    const minimum = el('select', {}, el('option', { value: '' }, '选择 GPU 后自动加载'));
+    const exact = el('div', { class: 'driver-choices', hidden: true });
+    const hint = el('p', { class: 'muted' }, idleHint);
+    const minField = label(minLabel, minimum);
+    const exactVersions = new Set();
+    let versions = [], generation = 0;
+    function sync() {
+      minField.hidden = mode.value !== 'minimum';
+      exact.hidden = mode.value !== 'exact';
+      minimum.disabled = mode.value !== 'minimum' || !versions.length;
+      onRefresh();
+    }
+    function renderExact() {
+      exact.replaceChildren(...versions.map(v => {
+        const cb = input('checkbox', '', { checked: exactVersions.has(v), onchange: () => {
+          if (cb.checked) exactVersions.add(v); else exactVersions.delete(v);
+        } });
+        return el('label', { class: 'check' }, cb, v);
+      }));
+    }
+    function reset(text = idleHint) {
+      generation++; versions = []; exactVersions.clear();
+      minimum.replaceChildren(el('option', { value: '' }, '等待自动加载驱动版本'));
+      renderExact(); hint.textContent = text; sync();
+    }
+    async function load(gpus, regions) {
+      if (!gpus.length) return;
+      const currentGen = ++generation, account = session().account;
+      hint.textContent = '正在加载主机显卡驱动…';
+      try {
+        const rows = await api.machines({ gpus, regions, gpuCount: 1 }, account, true);
+        if (currentGen !== generation || account !== session().account) return;
+        versions = availableDrivers(rows.filter(r => gpus.includes(r.gpu_name) && regions.some(region => region.signs.includes(r.region_sign))));
+        exactVersions.clear();
+        minimum.replaceChildren(el('option', { value: '' }, versions.length ? '请选择最低驱动版本' : '没有可用的驱动版本'),
+          ...versions.map(v => el('option', { value: v }, v)));
+        renderExact();
+        hint.textContent = versions.length ? `读取到 ${versions.length} 个已有版本，包含当前无空闲卡主机的驱动。指定版本可多选。` : '未读到有效驱动版本，可保持“不限制”或稍后重试。';
+      } catch (error) {
+        if (currentGen !== generation || account !== session().account) return;
+        hint.textContent = '驱动读取失败，请重试。'; throw error;
+      } finally { if (currentGen === generation) sync(); }
+    }
+    mode.addEventListener('change', sync);
+    sync();
+    return {
+      nodes: [label(modeLabel, mode), hint, minField, exact], reset, load, sync,
+      read: () => ({ mode: mode.value, value: mode.value === 'minimum' ? minimum.value : mode.value === 'exact' ? [...exactVersions].join(',') : '' })
+    };
+  }
+  let refreshNewForm = () => {};
+  const newDriver = createDriverFilter('显卡驱动筛选', '最低驱动版本', '选择 GPU 后自动加载已有驱动版本。', () => refreshNewForm());
   const gpuPicker = orderedPicker('可选 GPU 型号 · 多选，↑↓调整优先级', () => {
-    resetImages('选择 GPU 后自动加载镜像'); resetDrivers(); refreshNewForm();
-    if (gpuPicker.get().length) { autoLoad('drivers', loadDrivers); autoLoad('images', loadImages); }
+    resetImages('选择 GPU 后自动加载镜像'); cancelAuto('drivers'); newDriver.reset(); refreshNewForm();
+    if (gpuPicker.get().length) {
+      autoLoad('drivers', () => newDriver.load(gpuPicker.get().map(g => g.name), regionPicker.get()));
+      autoLoad('images', loadImages);
+    }
   });
   const regionPicker = orderedPicker('可选地区 · 多选，↑↓调整地区优先级', () => {
     gpuQueryGeneration++; gpuPicker.setOptions([]);
@@ -947,45 +1022,6 @@
   const minMemory = input('number', 0, { min: 0, step: 'any' });
   const minExpand = input('number', 0, { min: 0, step: 1 });
   const expand = input('number', 0, { min: 0, step: 1 });
-  const driverMode = el('select', {}, el('option', { value: 'any' }, '不限制'), el('option', { value: 'minimum' }, '最低版本'), el('option', { value: 'exact' }, '指定版本'));
-  const driverValue = el('select', {}, el('option', { value: '' }, '先读取已有驱动版本'));
-  const driverExact = el('div', { class: 'driver-choices', hidden: true });
-  const driverHint = el('p', { class: 'muted' }, '选择 GPU 后读取已有驱动版本。');
-  let driverVersions = [], driverQueryGeneration = 0;
-  const exactVersions = new Set();
-  function renderDriverOptions() {
-    driverExact.replaceChildren(...driverVersions.map(v => {
-      const cb = input('checkbox', '', { checked: exactVersions.has(v), onchange: () => {
-        if (cb.checked) exactVersions.add(v); else exactVersions.delete(v);
-      } });
-      return el('label', { class: 'check' }, cb, v);
-    }));
-  }
-  function resetDrivers() {
-    cancelAuto('drivers');
-    driverQueryGeneration++; driverVersions = []; exactVersions.clear();
-    driverValue.replaceChildren(el('option', { value: '' }, '等待自动加载驱动版本')); renderDriverOptions();
-    driverHint.textContent = '选择 GPU 后自动加载已有驱动版本。';
-  }
-  async function loadDrivers() {
-    const gpus = gpuPicker.get(); if (!gpus.length) throw new Error('先选择 GPU 型号');
-    const generation = ++driverQueryGeneration, account = session().account;
-    driverHint.textContent = '正在加载主机显卡驱动…';
-    try {
-      const c = { gpus: gpus.map(g => g.name), regions: regionPicker.get(), gpuCount: 1 };
-      const rows = await api.machines(c, account, true);
-      if (generation !== driverQueryGeneration || account !== session().account) return;
-      driverVersions = availableDrivers(rows.filter(r => c.gpus.includes(r.gpu_name) && c.regions.some(region => region.signs.includes(r.region_sign))));
-      exactVersions.clear();
-      driverValue.replaceChildren(el('option', { value: '' }, driverVersions.length ? '请选择最低驱动版本' : '没有可用的驱动版本'),
-        ...driverVersions.map(v => el('option', { value: v }, v)));
-      renderDriverOptions();
-      driverHint.textContent = driverVersions.length ? `读取到 ${driverVersions.length} 个已有版本，包含当前无空闲卡主机的驱动。指定版本可多选。` : '未读到有效驱动版本，可保持“不限制”或稍后重试。';
-    } catch (error) {
-      if (generation !== driverQueryGeneration || account !== session().account) return;
-      driverHint.textContent = '驱动读取失败，请重试。'; throw error;
-    } finally { if (generation === driverQueryGeneration) refreshNewForm(); }
-  }
   const imageType = el('select', {}, el('option', { value: 'base' }, '官方基础镜像'), el('option', { value: 'private' }, '我的私有镜像'));
   const imageSelect = el('select', {}, el('option', { value: '' }, '选择 GPU 后自动加载镜像'));
   let images = [], imageQueryGeneration = 0, gpuQueryGeneration = 0;
@@ -1039,10 +1075,9 @@
       ...images.map(i => el('option', { value: i.uuid }, i.name)));
     refreshNewForm();
   }
-  const minimumDriverField = label('最低驱动版本', driverValue);
   const filtersFields = el('fieldset', {}, el('div', { class: 'grid' }, label('每个实例 GPU 数量', gpuCount), label('实例最低内存（GB，0 不限制）', minMemory)),
     el('p', { class: 'muted' }, '内存按每张 GPU 分配的容量 × 所选卡数计算，筛选实例总内存。'),
-    label('显卡驱动筛选', driverMode), driverHint, minimumDriverField, driverExact,
+    ...newDriver.nodes,
     el('div', { class: 'grid' }, label('主机可扩容容量至少（GB）', minExpand), label('实际额外扩容（GB，0 使用基础盘）', expand)));
   const imageFields = el('fieldset', {}, label('镜像来源', imageType), label('使用的镜像', imageSelect));
   const startNewButton = button('添加并启动新实例任务', safeAction(async () => {
@@ -1050,7 +1085,7 @@
       const selectedGpus = gpuPicker.get();
       if (image && selectedGpus.some(g => g.chip_corp !== image.chip_corp || g.cpu_arch !== image.cpu_arch)) throw new Error('GPU 架构已更改，请重新读取镜像');
       const c = { gpus: selectedGpus.map(g => g.name), regions: regionPicker.get(), gpuCount: Number(gpuCount.value),
-        driver: { mode: driverMode.value, value: driverMode.value === 'minimum' ? driverValue.value : driverMode.value === 'exact' ? [...exactVersions].join(',') : '' }, minExpandGb: Number(minExpand.value), expandGb: Number(expand.value), minMemoryGb: Number(minMemory.value), image };
+        driver: newDriver.read(), minExpandGb: Number(minExpand.value), expandGb: Number(expand.value), minMemoryGb: Number(minMemory.value), image };
       validateNew(c);
       const account = session().account; if (!account) throw new Error('请先登录 AutoDL');
       const id = uid();
@@ -1062,14 +1097,11 @@
       });
       enableSound().catch(() => {}); show('tasks'); loop();
     }), 'primary');
-  function refreshNewForm() {
+  refreshNewForm = () => {
     const hasGpu = gpuPicker.get().length > 0;
     filtersFields.disabled = !hasGpu; imageFields.disabled = !hasGpu;
-    minimumDriverField.hidden = driverMode.value !== 'minimum'; driverExact.hidden = driverMode.value !== 'exact';
-    driverValue.disabled = driverMode.value !== 'minimum' || !driverVersions.length;
     startNewButton.disabled = !hasGpu || !imageSelect.value;
-  }
-  driverMode.addEventListener('change', refreshNewForm);
+  };
   views.new.append(el('p', { class: 'muted' }, '每个任务创建一个实例，可添加多个独立任务。按步骤配置；抢卡时仍优先 GPU 型号，再按地区排序。'),
     section(1, '选择地区', '地区自动加载，选择需要监控的机房。', regionPicker.node),
     section(2, '选择 GPU', '只展示所选地区中存在的型号。', gpuHint, gpuPicker.node),
@@ -1081,42 +1113,19 @@
 
   // 克隆目标与新实例使用相同筛选结构；地区和镜像固定由源实例提供。
   clonePanel.className = 'clone-filter-editor';
-  let cloneScopeKey = '', cloneScopeGeneration = 0, cloneDriverGeneration = 0, cloneRegions = [], cloneScopeReady = false;
+  let cloneScopeKey = '', cloneScopeGeneration = 0, cloneRegions = [], cloneScopeReady = false;
   const cloneScopeHint = el('p', { class: 'muted' }, '先选择源实例，自动加载其地区的 GPU。');
-  const cloneDriverHint = el('p', { class: 'muted' }, '选择目标 GPU 后自动加载已有驱动。');
   const cloneCount = input('number', 1, { min: 1, step: 1 });
   const cloneMemory = input('number', 0, { min: 0, step: 'any' });
   const cloneMinExpand = input('number', 0, { min: 0, step: 1 });
   const cloneExpand = input('number', 0, { min: 0, step: 1 });
-  const cloneDriverMode = el('select', {}, el('option', { value: 'any' }, '不限制'),
-    el('option', { value: 'minimum' }, '最低版本'), el('option', { value: 'exact' }, '指定版本'));
-  const cloneDriverMinimum = el('select', {}, el('option', { value: '' }, '选择 GPU 后自动加载'));
-  const cloneDriverExact = el('div', { class: 'driver-choices', hidden: true });
-  const cloneExactVersions = new Set();
-  const cloneMinimumField = label('克隆最低驱动版本', cloneDriverMinimum);
-  function updateCloneDriverMode() {
-    cloneMinimumField.hidden = cloneDriverMode.value !== 'minimum';
-    cloneDriverExact.hidden = cloneDriverMode.value !== 'exact';
-  }
-  cloneDriverMode.addEventListener('change', updateCloneDriverMode);
+  const cloneDriver = createDriverFilter('克隆显卡驱动筛选', '克隆最低驱动版本', '选择目标 GPU 后自动加载已有驱动。');
   const cloneGpuPicker = orderedPicker('目标 GPU · 多选，↑↓调整优先级', () => {
-    cloneDriverGeneration++; cancelAuto('clone-drivers'); cloneExactVersions.clear();
-    cloneDriverMinimum.replaceChildren(el('option', { value: '' }, '选择 GPU 后自动加载'));
-    cloneDriverExact.replaceChildren();
-    if (cloneGpuPicker.get().length) autoLoad('clone-drivers', loadCloneDrivers);
-    cloneDriverHint.textContent = cloneGpuPicker.get().length ? '正在加载目标 GPU 的驱动…' : '选择目标 GPU 后自动加载已有驱动。';
+    cancelAuto('clone-drivers'); cloneDriver.reset();
+    if (cloneGpuPicker.get().length && cloneScopeReady) {
+      autoLoad('clone-drivers', () => cloneDriver.load(cloneGpuPicker.get().map(g => g.name), cloneRegions));
+    }
   });
-  async function loadCloneDrivers() {
-    const gpus = cloneGpuPicker.get().map(g => g.name); if (!gpus.length || !cloneScopeReady) return;
-    const generation = ++cloneDriverGeneration, account = session().account;
-    const rows = await api.machines({ gpus, regions: cloneRegions, gpuCount: 1 }, account, true);
-    if (generation !== cloneDriverGeneration || account !== session().account) return;
-    const versions = availableDrivers(rows.filter(r => gpus.includes(r.gpu_name) && cloneRegions.some(region => region.signs.includes(r.region_sign))));
-    cloneDriverMinimum.replaceChildren(el('option', { value: '' }, '请选择最低驱动版本'), ...versions.map(v => el('option', { value: v }, v)));
-    cloneDriverExact.replaceChildren(...versions.map(v => el('label', { class: 'check' },
-      input('checkbox', '', { onchange: e => { if (e.target.checked) cloneExactVersions.add(v); else cloneExactVersions.delete(v); } }), v)));
-    cloneDriverHint.textContent = versions.length ? `已加载 ${versions.length} 个驱动版本，指定版本可多选。` : '暂无有效驱动版本，可选择“不限制”。';
-  }
   function refreshCloneEditor() {
     const rows = [...selectedInstances.values()];
     const key = `${session().account}|${rows.map(r => `${r.uuid}:${r.region_sign}`).sort().join('|')}`;
@@ -1154,18 +1163,17 @@
   function readCloneFilters() {
     if (!cloneScopeReady) throw new Error('请等待克隆目标卡型加载完成');
     const c = { gpus: cloneGpuPicker.get().map(g => g.name), gpuCount: Number(cloneCount.value),
-      driver: { mode: cloneDriverMode.value, value: cloneDriverMode.value === 'minimum' ? cloneDriverMinimum.value : cloneDriverMode.value === 'exact' ? [...cloneExactVersions].join(',') : '' },
+      driver: cloneDriver.read(),
       minExpandGb: Number(cloneMinExpand.value), expandGb: Number(cloneExpand.value), minMemoryGb: Number(cloneMemory.value) };
     validateNew({ ...c, regions: cloneRegions, image: { uuid: 'source-instance' } }); return c;
   }
   clonePanel.append(section(null, '备用克隆目标筛选', '优先按原配置开启原实例；以下条件仅用于本机无法开机时的克隆备用路径。可更换卡型和卡数，地区及系统盘固定。',
     cloneScopeHint, cloneGpuPicker.node,
     el('div', { class: 'grid' }, label('克隆 GPU 数量', cloneCount), label('克隆实例最低内存（GB，0 不限制）', cloneMemory)),
-    el('p', { class: 'muted' }, '按每张 GPU 分配的内存 × 目标卡数筛选实例总内存。'), label('克隆显卡驱动筛选', cloneDriverMode),
-    cloneDriverHint, cloneMinimumField, cloneDriverExact,
+    el('p', { class: 'muted' }, '按每张 GPU 分配的内存 × 目标卡数筛选实例总内存。'),
+    ...cloneDriver.nodes,
     el('div', { class: 'grid' }, label('克隆主机可扩容容量至少（GB）', cloneMinExpand), label('克隆实际额外扩容（GB）', cloneExpand)),
     el('p', { class: 'muted' }, '始终复制系统盘和数据盘。若所选扩容小于完整复制所需容量，会自动提高目标盘容量。')));
-  updateCloneDriverMode();
 
   const settings = read().settings;
   const interval = input('number', settings.intervalSeconds, { min: 1, step: 1 });

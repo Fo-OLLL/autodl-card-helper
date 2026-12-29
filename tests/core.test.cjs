@@ -3,7 +3,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Api, ApiError, Engine, fresh, compareVersion, sortMachines, createPayload, groupRegions,
   flattenImages, regionalGpuOptions, availableDrivers, instanceDisplay, cloneSourceConfig, cloneDefaults, clonePayload, cloneDataReady, applyCloneFilters,
-  isGpuRunning, hasEnoughGpu, parseRetryAfter, isRateLimit, serverChanUrl, validateNew } = require('../autodl-helper.user.js');
+  isGpuRunning, hasEnoughGpu, parseRetryAfter, isRateLimit, pushLog, serverChanUrl, validateNew } = require('../autodl-helper.user.js');
 const copy = x => JSON.parse(JSON.stringify(x));
 const GB = 1024 ** 3;
 const config = () => ({ gpus: ['RTX 4090D', 'RTX 4090'], regions: [{ name: '北京', signs: ['bj'] }, { name: '西北', signs: ['west'] }],
@@ -462,4 +462,40 @@ test('日志记录动作、限流退避与恢复，高频重复等待按心跳�
   assert.equal(cloneRateLimited.calls.filter(c => c[0] === 'clone').length, 0);
   assert.equal(cloneRateLimited.read().tasks[0].sourceStartIntent, null);
   assert.equal(cloneRateLimited.read().logs[0].level, 'limit');
+});
+test('原实例开机未见 starting 就退回关机态时不擅自克隆，超 2 分钟提示核对', async () => {
+  const f = fixture([cloneTask()], {
+    instances: async () => [{ ...sourceRow(), status: 'shutdown_by_starting_error' }],
+    machineDetail: async () => ({ gpu_idle_num: 2 }),
+    machines: async () => [machine({ max_instance_disk_size: 100 * GB })]
+  });
+  await f.engine.tick();
+  assert.equal(f.calls.filter(c => c[0] === 'powerOn').length, 1);
+  f.advance(121000); await f.engine.tick();
+  assert.equal(f.calls.filter(c => c[0] === 'clone').length, 0);
+  assert.match(f.read().tasks[0].message, /已超 2 分钟/);
+});
+test('写动作明确拒绝时清除 lastAction 避免误冷却，结果不确定时保留', async () => {
+  let failPowerOn = new ApiError('库存不足', 'GpuUnavailable', false);
+  const f = fixture([existing('a')], {
+    instances: async () => [{ uuid: 'a', status: 'shutdown' }],
+    powerOn: async () => { if (failPowerOn) throw failPowerOn; }
+  });
+  await f.engine.tick();
+  assert.equal(f.read().tasks[0].lastAction, null);
+  failPowerOn = new ApiError('网络超时', 'Timeout', true);
+  f.advance(10000); await f.engine.tick();
+  assert.equal(f.read().tasks[0].lastAction?.type, 'on');
+});
+test('pushLog 截断上限为 200 条，空串扩容视作缺失，分页结构变更携带接口路径', async () => {
+  const s = fresh();
+  for (let i = 0; i < 205; i++) pushLog(s, 'info', `msg-${i}`, {}, i);
+  assert.equal(s.logs.length, 200);
+  assert.equal(s.logs[0].text, 'msg-204');
+  assert.throws(() => cloneSourceConfig({ ...sourceRow(), expand_data_disk_size: '' }, { ...sourceSnapshot(), expand_data_disk_size: '' },
+    [{ data_center: 'west', region_name: '西北', region_sign: 'west', visible: 'all', used_for: 'all' }]));
+  const badApi = new Api(() => ({ token: 't', account: 'a', appVersion: '1' }), async () => ({
+    ok: true, json: async () => ({ code: 'Success', data: {} })
+  }));
+  await assert.rejects(badApi.instances('a'), e => e.code === 'SchemaChanged' && e.path === '/api/v1/instance');
 });
