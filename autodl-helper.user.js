@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         AutoDL 抢卡助手
 // @namespace    autodl-card-helper
-// @version      0.3.5
-// @homepageURL  https://github.com/Fo-OLLL/autodl-card-helper
-// @supportURL   https://github.com/Fo-OLLL/autodl-card-helper/issues
-// @updateURL    https://raw.githubusercontent.com/Fo-OLLL/autodl-card-helper/main/autodl-helper.user.js
-// @downloadURL  https://raw.githubusercontent.com/Fo-OLLL/autodl-card-helper/main/autodl-helper.user.js
+// @version      0.3.6
+// @homepageURL  https://github.com/hysltway/autodl-card-helper
+// @supportURL   https://github.com/hysltway/autodl-card-helper/issues
+// @updateURL    https://raw.githubusercontent.com/hysltway/autodl-card-helper/main/autodl-helper.user.js
+// @downloadURL  https://raw.githubusercontent.com/hysltway/autodl-card-helper/main/autodl-helper.user.js
 // @description  多实例抢开机、多任务抢新实例、刷新恢复和可选 Server酱通知
 // @match        https://www.autodl.com/*
 // @run-at       document-idle
@@ -25,8 +25,28 @@
   const GiB = 1024 ** 3;
   const active = t => t?.status === 'active';
   const uid = () => globalThis.crypto.randomUUID();
-  const fresh = () => ({ version: 1, nextCycleAt: 0, settings: { intervalSeconds: 10, sound: true, desktop: true,
-    serverChan: false, sendKey: '' }, tasks: [], events: [], logs: [] });
+  const LOG_LIMIT = 200;
+  const HEARTBEAT_MS = 60000;
+  const formatClock = ts => ts ? new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }) : '--:--:--';
+  const formatDateTime = ts => ts ? new Date(ts).toLocaleString('zh-CN', { hour12: false }) : '-';
+  const isRateLimit = (code, msg) => /rate.?limit|too.?many|throttl|限流|频繁|请求过多|操作过快/i.test(`${code || ''} ${msg || ''}`);
+  function parseRetryAfter(value, now = Date.now()) {
+    if (!value) return 0;
+    const text = String(value).trim();
+    if (/^\d+(?:\.\d+)?$/.test(text)) return Math.min(600000, Math.max(0, Math.ceil(Number(text) * 1000)));
+    const date = Date.parse(text);
+    return Number.isFinite(date) ? Math.min(600000, Math.max(0, date - now)) : 0;
+  }
+  function pushLog(s, level, text, meta = {}, at = Date.now()) {
+    if (!Array.isArray(s.logs)) s.logs = [];
+    const entry = { at, level, text };
+    if (meta.task) entry.task = meta.task;
+    if (meta.code) entry.code = meta.code;
+    s.logs.unshift(entry);
+    if (s.logs.length > LOG_LIMIT) s.logs.length = LOG_LIMIT;
+  }
+  const fresh = () => ({ version: 1, nextCycleAt: 0, lastCycleAt: 0, cycleCount: 0, lastCycleDurationMs: 0, lastCycleError: '',
+    settings: { intervalSeconds: 10, sound: true, desktop: true, serverChan: false, sendKey: '' }, tasks: [], events: [], logs: [] });
   const clone = x => JSON.parse(JSON.stringify(x));
   function compareVersion(a, b) {
     const parts = v => /^\d+(?:\.\d+)*$/.test(String(v).trim()) ? String(v).trim().split('.').map(Number) : null;
@@ -167,35 +187,81 @@
       keep_src_user_service_address_after_clone: false, ft_sparse: false });
     return payload;
   }
+  function cloneDefaults(sources, snapshots, options) {
+    const validIds = new Set(options.map(g => g.id));
+    const gpuIds = [];
+    let expandGb = 0;
+    for (const source of sources) {
+      const snap = snapshots?.[source.uuid] || {};
+      const gpu = snap.machine_info_snapshot?.gpu_name || source.snapshot_gpu_alias_name || source.gpu_name;
+      if (gpu && validIds.has(gpu) && !gpuIds.includes(gpu)) gpuIds.push(gpu);
+      const extra = Number(snap.expand_data_disk_size ?? source.expand_data_disk_size);
+      if (Number.isFinite(extra) && extra > 0) expandGb = Math.max(expandGb, Math.ceil(extra / GiB));
+    }
+    return { gpuIds, minExpandGb: expandGb, expandGb };
+  }
   function cloneDataReady(row) {
     return ['Succeed', 'Success'].includes(row.additional_info?.copy_data_disk_after_clone_status);
   }
   const shutdownStates = new Set(['shutdown', 'shutdown_by_starting_error', 'shutdown_by_running_error']);
   class ApiError extends Error {
-    constructor(message, code = 'NetworkError', uncertain = false) {
+    constructor(message, code = 'NetworkError', uncertain = false, meta = {}) {
       super(message); this.code = code; this.uncertain = uncertain;
+      this.path = meta.path || ''; this.status = meta.status || 0;
+      this.retryAfterMs = meta.retryAfterMs || 0; this.rateLimited = Boolean(meta.rateLimited);
     }
   }
   class Api {
     constructor(session, fetcher = (...args) => globalThis.fetch(...args)) { this.session = session; this.fetcher = fetcher; }
     async call(path, body, account) {
       const session = this.session();
-      if (!session.token || !session.account) throw new ApiError('请登录 AutoDL，任务会在登录后继续', 'AuthorizeFailed');
-      if (account && account !== session.account) throw new ApiError('当前账号与任务所属账号不同，等待切回原账号', 'AccountChanged');
+      const rawPath = path.split('?')[0];
+      if (!session.token || !session.account) throw new ApiError('请登录 AutoDL，任务会在登录后继续', 'AuthorizeFailed', false, { path: rawPath });
+      if (account && account !== session.account) throw new ApiError('当前账号与任务所属账号不同，等待切回原账号', 'AccountChanged', false, { path: rawPath });
       if (session.subUser) path = path.replace('/api/v1/', '/api/v1/sub_user/');
+      const shortPath = path.split('?')[0];
       const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
       try {
         const res = await this.fetcher(path, { method: body === undefined ? 'GET' : 'POST', credentials: 'include',
           headers: { Authorization: session.token, AppVersion: session.appVersion, 'Content-Type': 'application/json' },
           ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: controller.signal });
-        if (!res.ok) throw new ApiError(`接口 HTTP ${res.status}`, `HTTP${res.status}`, res.status >= 500);
+        if (!res.ok) {
+          let detail = '', code = `HTTP${res.status}`;
+          try {
+            const text = await res.text?.();
+            if (text) {
+              try {
+                const errJson = JSON.parse(text);
+                detail = String(errJson.msg || errJson.message || errJson.code || '').slice(0, 160);
+                if (errJson.code) code = `HTTP${res.status}/${errJson.code}`;
+              } catch { detail = text.trim().slice(0, 120); }
+            }
+          } catch {}
+          const retryAfterMs = parseRetryAfter(res.headers?.get?.('Retry-After'));
+          const rateLimited = res.status === 429 || isRateLimit(code, detail);
+          const label = rateLimited ? `触发限流 HTTP ${res.status}` : `接口 HTTP ${res.status}`;
+          throw new ApiError(detail ? `${label}：${detail}` : label, code, res.status >= 500,
+            { path: shortPath, status: res.status, retryAfterMs, rateLimited });
+        }
         let json;
-        try { json = await res.json(); } catch { throw new ApiError('接口返回了无法解析的内容', 'InvalidResponse', true); }
-        if (json.code !== 'Success') throw new ApiError(String(json.msg || json.code || '接口返回异常').slice(0, 240), json.code || 'InvalidResponse', !json.code);
+        try { json = await res.json(); } catch {
+          throw new ApiError('接口返回了无法解析的内容', 'InvalidResponse', true, { path: shortPath, status: res.status });
+        }
+        if (json.code !== 'Success') {
+          const msg = String(json.msg || json.code || '接口返回异常').slice(0, 240);
+          const code = json.code || 'InvalidResponse';
+          const rateLimited = isRateLimit(code, msg);
+          throw new ApiError(rateLimited ? `触发限流：${msg}` : msg, code, !json.code,
+            { path: shortPath, status: res.status, rateLimited });
+        }
         return json.data;
       } catch (error) {
         if (error instanceof ApiError) throw error;
-        throw new ApiError('网络中断或请求超时，等待下一轮核对', 'NetworkError', true);
+        if (error?.name === 'AbortError') {
+          throw new ApiError('请求超时（15 秒），等待下一轮核对', 'Timeout', true, { path: shortPath });
+        }
+        const detail = error?.message ? `：${String(error.message).slice(0, 80)}` : '';
+        throw new ApiError(`网络中断${detail}，等待下一轮核对`, 'NetworkError', true, { path: shortPath });
       } finally { clearTimeout(timer); }
     }
     async pages(path, body, account) {
@@ -232,81 +298,123 @@
     async patch(id, fn) {
       return this.update(s => { const task = s.tasks.find(t => t.id === id); if (task && active(task)) return fn(task, s); });
     }
-    async message(id, text) { await this.patch(id, t => { t.message = text; }); }
-    async success(id, instance, completedVia) {
+    markHealthy(t, s) {
+      if (t.errors > 0) {
+        pushLog(s, 'info', `检查已恢复正常（此前连续失败 ${t.errors} 次）`, { task: t.name }, this.now());
+        t.errors = 0; t.lastError = ''; t.lastErrorCode = ''; t.rateLimitedUntil = 0;
+      }
+    }
+    async message(id, text, opts = {}) {
       await this.patch(id, (t, s) => {
-        t.status = 'success'; t.instanceUuid = instance.uuid; t.message = 'GPU 开机成功'; t.completedAt = this.now();
-        if (completedVia) t.completedVia = completedVia;
-        s.events.push({ id: t.id, taskName: t.name, instanceUuid: instance.uuid, createdAt: this.now(),
-          desktop: false, sound: false, server: false, serverAttempts: 0, nextAt: 0 });
-        s.logs.unshift({ at: this.now(), text: `${t.name}：GPU 开机成功 (${instance.uuid})` });
-        s.logs = s.logs.slice(0, 100);
+        const now = this.now();
+        this.markHealthy(t, s);
+        if (opts.checked) { t.checks = (t.checks || 0) + 1; t.lastCheckAt = now; }
+        if (opts.action) t.actions = (t.actions || 0) + 1;
+        const key = opts.logKey ?? text;
+        const isImmediate = opts.alwaysLog || opts.level === 'action' || opts.level === 'warn';
+        const shouldLog = isImmediate || key !== t.lastLogKey || now - (t.lastLogAt || 0) >= HEARTBEAT_MS;
+        t.message = text;
+        if (shouldLog) {
+          const suffix = !isImmediate && key === t.lastLogKey ? `（已检查 ${t.checks || 1} 次）` : '';
+          pushLog(s, opts.level || 'info', `${text}${suffix}`, { task: t.name, code: opts.code }, now);
+          t.lastLogKey = key; t.lastLogAt = now;
+        }
       });
     }
-    async preferOriginal(task, source) {
+    async success(id, instance, completedVia) {
+      await this.patch(id, (t, s) => {
+        const now = this.now();
+        t.checks = (t.checks || 0) + 1; t.lastCheckAt = now;
+        this.markHealthy(t, s);
+        t.status = 'success'; t.instanceUuid = instance.uuid; t.message = 'GPU 开机成功'; t.completedAt = now;
+        if (completedVia) t.completedVia = completedVia;
+        s.events.push({ id: t.id, taskName: t.name, instanceUuid: instance.uuid, createdAt: now,
+          desktop: false, sound: false, server: false, serverAttempts: 0, nextAt: 0 });
+        const via = completedVia === 'original' ? '（原实例）' : t.kind === 'clone' ? '（克隆实例）' : '';
+        pushLog(s, 'success', `GPU 开机成功${via} (${instance.uuid})`, { task: t.name }, now);
+      });
+    }
+    async preferOriginal(task, source, ctx = {}) {
       if (isGpuRunning(source)) { await this.success(task.id, source, 'original'); return true; }
       // 已发送的原实例开机请求必须先确认结果，不能并行创建克隆实例。
       if (task.sourceStartIntent) {
         if (source.status === 'starting') {
           await this.patch(task.id, t => { t.sourceStartIntent.observedStarting = true; });
         } else if (task.sourceStartIntent.observedStarting && shutdownStates.has(source.status)) {
-          await this.patch(task.id, (t, s) => { t.sourceStartIntent = null; t.sourceRetryAfter = this.now() + s.settings.intervalSeconds * 1000; });
+          await this.patch(task.id, (t, s) => {
+            t.sourceStartIntent = null; t.sourceRetryAfter = this.now() + s.settings.intervalSeconds * 1000;
+            pushLog(s, 'warn', '原实例启动后再次关机，允许转入备用克隆', { task: t.name }, this.now());
+          });
           return false;
         }
-        await this.message(task.id, '原实例开机请求待确认，优先等待其结果，暂不克隆'); return true;
+        await this.message(task.id, '原实例开机请求待确认，优先等待其结果，暂不克隆', { logKey: 'orig-intent-wait', checked: true }); return true;
       }
       if (!(source.status === 'running' && source.start_mode === 'non_gpu') && !shutdownStates.has(source.status)) {
-        await this.message(task.id, '优先等待原实例状态变化，暂不克隆'); return true;
+        await this.message(task.id, `优先等待原实例状态变化（${source.status}），暂不克隆`, { logKey: `orig-status-${source.status}`, checked: true }); return true;
       }
       if ((task.sourceRetryAfter || 0) > this.now()) return false;
       if (!source.machine_id || !Number.isInteger(Number(source.req_gpu_amount)) || Number(source.req_gpu_amount) < 1) {
-        await this.message(task.id, '等待确认原实例主机和卡数，暂不克隆'); return true;
+        await this.message(task.id, '等待确认原实例主机和卡数，暂不克隆', { logKey: 'orig-meta-wait', checked: true }); return true;
       }
       const machine = await this.api.machineDetail(source.machine_id, task.account);
-      if (!hasEnoughGpu(machine, source.req_gpu_amount)) return false;
+      if (!hasEnoughGpu(machine, source.req_gpu_amount)) {
+        ctx.origHint = [3, 4, 5, 6].includes(Number(machine?.on_line))
+          ? `原主机维护中 (on_line=${machine.on_line})`
+          : `原主机空闲 ${machine?.gpu_idle_num ?? '?'} / 需 ${source.req_gpu_amount} 张`;
+        return false;
+      }
       if (source.status === 'running') {
         if (task.lastAction?.type === 'off' && this.now() - task.lastAction.at < 60000) {
-          await this.message(task.id, '原主机有卡，等待无卡实例关机后优先开机'); return true;
+          await this.message(task.id, '原主机有卡，等待无卡实例关机后优先开机', { logKey: 'orig-off-wait', checked: true }); return true;
         }
         if (!await this.patch(task.id, t => { t.lastAction = { type: 'off', at: this.now() }; return true; })) return true;
         await this.api.powerOff(source.uuid, task.account);
-        await this.message(task.id, '原主机有卡，已请求关机，接下来优先开启原实例'); return true;
+        await this.message(task.id, `原主机空闲 ${machine.gpu_idle_num} / 需 ${source.req_gpu_amount} 张，已请求关机准备优先开机 (${source.uuid})`, { level: 'action', action: true, checked: true }); return true;
       }
       if (!await this.patch(task.id, t => { t.sourceStartIntent = { at: this.now(), observedStarting: false }; return true; })) return true;
       try {
         await this.api.powerOn(source.uuid, task.account);
-        await this.message(task.id, '优先开启原实例，等待 GPU 运行；暂不克隆'); return true;
+        await this.message(task.id, `原主机空闲 ${machine.gpu_idle_num} / 需 ${source.req_gpu_amount} 张，已优先请求原实例开机 (${source.uuid})`, { level: 'action', action: true, checked: true }); return true;
       } catch (error) {
         if (error.uncertain) throw error;
-        await this.patch(task.id, (t, s) => { t.sourceStartIntent = null; t.sourceRetryAfter = this.now() + s.settings.intervalSeconds * 1000; });
-        if (['AuthorizeFailed', 'AccountChanged'].includes(error.code)) throw error;
+        const stopFallback = ['AuthorizeFailed', 'AccountChanged'].includes(error.code) || error.rateLimited;
+        await this.patch(task.id, (t, s) => {
+          t.sourceStartIntent = null; t.sourceRetryAfter = this.now() + s.settings.intervalSeconds * 1000;
+          if (!stopFallback) pushLog(s, 'warn', `原实例开机被拒绝：${error.message}，转入备用克隆`, { task: t.name, code: error.code }, this.now());
+        });
+        if (stopFallback) throw error;
         return false; // 明确开机失败时才尝试克隆备用路径。
       }
     }
     async step(id) {
       let t = this.read().tasks.find(t => t.id === id);
       if (!t || !active(t) || (t.nextAt || 0) > this.now()) return;
+      let checked = false;
       try {
         const rows = await this.api.instances(t.account);
         t = this.read().tasks.find(t => t.id === id);
         if (!t || !active(t)) return;
         if (['new', 'clone'].includes(t.kind) && !t.instanceUuid) {
           const found = rows.filter(r => r.name === t.marker);
-          if (found.length > 1) { await this.message(id, '发现多个同名创建结果，请在控制台核对；任务保留'); return; }
+          if (found.length > 1) { await this.message(id, `发现 ${found.length} 个同名创建结果 (${t.marker})，请在控制台核对；任务保留`, { level: 'warn', logKey: 'dup-marker', checked: true }); return; }
           if (found.length === 1) {
-            await this.patch(id, t => { t.instanceUuid = found[0].uuid; t.intent = null; });
+            await this.patch(id, (t, s) => {
+              t.instanceUuid = found[0].uuid; t.intent = null;
+              pushLog(s, 'info', `通过名称 ${t.marker} 认领到已创建实例 (${found[0].uuid})`, { task: t.name }, this.now());
+            });
             t = this.read().tasks.find(t => t.id === id);
             if (!active(t)) return;
           } else if (t.intent) {
-            await this.message(id, `创建结果待核对，持续查找实例 ${t.marker}，不会重复下单`); return;
+            await this.message(id, `创建结果待核对，持续查找实例 ${t.marker}，不会重复下单`, { level: 'warn', logKey: 'intent-pending', checked: true }); return;
           } else {
             let source;
+            const ctx = {};
             if (t.kind === 'clone') {
               source = rows.find(r => r.uuid === t.sourceUuid);
-              if (!source) { await this.message(id, '等待源实例出现，未创建新实例'); return; }
-              if (await this.preferOriginal(t, source)) return;
+              if (!source) { await this.message(id, '等待源实例出现，未创建新实例', { logKey: 'clone-no-source', checked: true }); return; }
+              if (await this.preferOriginal(t, source, ctx)) return;
               if (source.status !== 'running' && !shutdownStates.has(source.status)) {
-                await this.message(id, '等待源实例状态变化，准备克隆'); return;
+                await this.message(id, `等待源实例状态变化（${source.status}），准备克隆`, { logKey: `clone-source-${source.status}`, checked: true }); return;
               }
               const config = applyCloneFilters(cloneSourceConfig(source, await this.api.snapshot(source.uuid, t.account), await this.api.regions(t.account)), t.targetFilters);
               if (!await this.patch(id, task => { task.config = config; return true; })) return;
@@ -319,7 +427,9 @@
               return c && m.machine_id !== rows.find(r => r.uuid === t.sourceUuid)?.machine_id && matchesMachine(m, c);
             }), t.config) : sortMachines(inventory, t.config);
             if (!machines.length) {
-              await this.message(id, source?.status === 'running' ? '保持源实例运行，等待符合筛选的空闲 GPU 后再关机克隆' : '等待符合条件的空闲 GPU'); return;
+              const detail = `${ctx.origHint ? `${ctx.origHint}；` : ''}目标库存返回 ${inventory.length} 台，符合条件 0 台`;
+              await this.message(id, `${source?.status === 'running' ? '保持源实例运行，等待符合筛选的空闲 GPU 后再关机克隆' : '等待符合条件的空闲 GPU'}（${detail}）`,
+                { logKey: source?.status === 'running' ? 'clone-wait-gpu' : 'new-wait-gpu', checked: true }); return;
             }
             // 查找克隆主机期间原主机可能刚释放 GPU，下单前再次给原实例优先权。
             if (source) {
@@ -327,18 +437,28 @@
               if (!active(latest) || await this.preferOriginal(latest, source)) return;
             }
             if (source && !shutdownStates.has(source.status)) {
+              const first = machines[0];
               if (!t.lastAction || this.now() - t.lastAction.at >= 60000) {
                 if (!await this.patch(id, t => { t.lastAction = { type: 'off', at: this.now() }; return true; })) return;
                 await this.api.powerOff(source.uuid, t.account);
+                await this.message(id, `发现 ${machines.length} 台符合条件主机（首选 ${first.gpu_name} / ${first.machine_id}），已请求关机源实例 (${source.uuid})`, { level: 'action', action: true, checked: true }); return;
               }
-              await this.message(id, '已发现符合条件的空闲 GPU，等待源实例关机后克隆'); return;
+              await this.message(id, `发现 ${machines.length} 台符合条件主机，等待源实例关机后克隆`, { logKey: 'clone-wait-off', checked: true }); return;
             }
             const machine = machines[0];
-            const prepared = await this.patch(id, t => {
-              t.intent = { at: this.now(), machineId: machine.machine_id };
-              t.message = `正在创建：${machine.gpu_name} / ${machine.region_name || machine.region_sign}`;
+            const kindLabel = t.kind === 'clone' ? '克隆' : '创建';
+            const regionLabel = machine.region_name || machine.region_sign;
+            const prepared = await this.patch(id, (t, s) => {
+              const now = this.now();
+              this.markHealthy(t, s);
+              t.checks = (t.checks || 0) + 1; t.lastCheckAt = now; t.actions = (t.actions || 0) + 1;
+              t.intent = { at: now, machineId: machine.machine_id };
+              t.message = `正在${kindLabel}：${machine.gpu_name} / ${regionLabel} (${machine.machine_id})`;
+              t.lastLogKey = `submit-${machine.machine_id}`; t.lastLogAt = now;
+              pushLog(s, 'action', `发现 ${machines.length} 台符合条件主机，正在${kindLabel}：${machine.gpu_name} / ${regionLabel}，主机 ${machine.machine_id}，空闲 ${machine.gpu_idle_num} 卡`, { task: t.name }, now);
               return clone(t);
             });
+            checked = true;
             if (!prepared || !active(this.read().tasks.find(t => t.id === id))) return;
             try {
               const result = prepared.kind === 'clone' ? await this.api.clone(prepared, machine) : await this.api.create(prepared, machine);
@@ -346,7 +466,11 @@
               // 取消后的已发送请求仍需保存返回值，以便显示其实际结果。
               await this.update(s => { const task = s.tasks.find(t => t.id === id); if (!task) return;
                 if (uuid) { task.instanceUuid = uuid; task.intent = null; }
-                task.message = active(task) ? (uuid ? '创建已受理，等待 GPU 运行' : '创建已受理，正在核对实例列表') : '已取消；创建请求已发送，请核对控制台';
+                const text = active(task)
+                  ? (uuid ? `${kindLabel}已受理 (${uuid})，等待 GPU 运行` : `${kindLabel}已受理但未返回 UUID，持续核对 ${prepared.marker}`)
+                  : `已取消；${kindLabel}请求已发送${uuid ? ` (${uuid})` : ''}，请核对控制台`;
+                task.message = text;
+                pushLog(s, active(task) && uuid ? 'action' : 'warn', text, { task: task.name }, this.now());
               });
             } catch (error) {
               if (!error.uncertain) await this.patch(id, t => { t.intent = null; });
@@ -356,54 +480,77 @@
           }
         }
         const row = rows.find(r => r.uuid === t.instanceUuid);
-        if (!row) { await this.message(id, '等待实例出现在列表中；请确认实例未被释放'); return; }
+        if (!row) { await this.message(id, '等待实例出现在列表中；请确认实例未被释放', { level: 'warn', logKey: 'missing-row', checked: true }); return; }
         if (t.kind === 'clone' && row.status === 'created_clone_failed') {
-          if (t.lastAction?.type === 'retryClone' && this.now() - t.lastAction.at < 60000) return;
+          if (t.lastAction?.type === 'retryClone' && this.now() - t.lastAction.at < 60000) {
+            await this.message(id, '重试克隆冷却中，等待响应', { logKey: 'retry-clone-wait', checked: true }); return;
+          }
           if (!await this.patch(id, t => { t.lastAction = { type: 'retryClone', at: this.now() }; return true; })) return;
-          await this.api.retryClone(row.uuid, t.account); await this.message(id, '重试原克隆实例，不重复创建'); return;
+          await this.api.retryClone(row.uuid, t.account);
+          await this.message(id, `已请求重试原克隆实例 (${row.uuid})，不重复创建`, { level: 'action', action: true, checked: true }); return;
         }
         if (isGpuRunning(row)) {
           if (t.kind === 'clone' && !cloneDataReady(row)) {
-            await this.message(id, `GPU 已运行，等待数据盘复制完成：${row.additional_info?.copy_data_disk_after_clone_status || '状态待确认'}`); return;
+            const copyStatus = row.additional_info?.copy_data_disk_after_clone_status || '状态待确认';
+            await this.message(id, `GPU 已运行，等待数据盘复制完成：${copyStatus}`, { logKey: `clone-copy-${copyStatus}`, checked: true }); return;
           }
           await this.success(id, row); return;
         }
         if (row.status === 'running' && row.start_mode === 'non_gpu') {
           if (t.lastAction?.type === 'off' && this.now() - t.lastAction.at < 60000) {
-            await this.message(id, '等待无卡实例关机完成'); return;
+            await this.message(id, '等待无卡实例关机完成', { logKey: 'non-gpu-off-wait', checked: true }); return;
           }
           if (!row.machine_id || !Number.isInteger(Number(row.req_gpu_amount)) || Number(row.req_gpu_amount) < 1) {
-            await this.message(id, '保持无卡模式运行，等待确认主机和所需 GPU 数量'); return;
+            await this.message(id, '保持无卡模式运行，等待确认主机和所需 GPU 数量', { level: 'warn', logKey: 'non-gpu-meta', checked: true }); return;
           }
           const machine = await this.api.machineDetail(row.machine_id, t.account);
           if (!hasEnoughGpu(machine, row.req_gpu_amount)) {
-            await this.message(id, `保持无卡模式运行，等待原主机空闲 GPU 达到 ${row.req_gpu_amount} 张`); return;
+            const reason = [3, 4, 5, 6].includes(Number(machine?.on_line))
+              ? `原主机维护中 (on_line=${machine.on_line})`
+              : `原主机空闲 ${machine?.gpu_idle_num ?? '?'} / 需 ${row.req_gpu_amount} 张`;
+            await this.message(id, `保持无卡模式运行，等待原主机库存（${reason}）`, { logKey: 'non-gpu-wait', checked: true }); return;
           }
           if (!await this.patch(id, t => { t.lastAction = { type: 'off', at: this.now() }; return true; })) return;
           await this.api.powerOff(row.uuid, t.account);
-          await this.message(id, '已检测到足够空闲 GPU，等待无卡实例关机后抢卡');
+          await this.message(id, `原主机空闲 ${machine.gpu_idle_num} / 需 ${row.req_gpu_amount} 张，已请求无卡关机准备抢卡`, { level: 'action', action: true, checked: true });
         } else if (shutdownStates.has(row.status)) {
           if (t.lastAction?.type === 'on' && this.now() - t.lastAction.at < 30000) {
-            await this.message(id, '等待开机结果'); return;
+            await this.message(id, '等待开机结果', { logKey: 'power-on-wait', checked: true }); return;
           }
           if (!await this.patch(id, t => { t.lastAction = { type: 'on', at: this.now() }; return true; })) return;
           await this.api.powerOn(row.uuid, t.account);
-          await this.message(id, '开机已受理，等待 GPU 运行');
+          await this.message(id, `已发送 GPU 开机请求 (${row.uuid})，等待 GPU 运行`, { level: 'action', action: true, checked: true });
         } else if (['new', 'clone'].includes(t.kind) && ['create_failed', 're_init_failed'].includes(row.status)) {
-          if (t.lastAction?.type === 'init' && this.now() - t.lastAction.at < 60000) return;
+          if (t.lastAction?.type === 'init' && this.now() - t.lastAction.at < 60000) {
+            await this.message(id, '重试初始化冷却中，等待响应', { logKey: 'init-wait', checked: true }); return;
+          }
           if (!await this.patch(id, t => { t.lastAction = { type: 'init', at: this.now() }; return true; })) return;
           await this.api.init(row.uuid, t.account);
-          await this.message(id, '请求重试创建原实例');
-        } else await this.message(id, `等待实例状态变化：${row.status} / ${row.start_mode || '模式未知'}`);
-        await this.patch(id, t => { t.errors = 0; });
+          await this.message(id, `已请求重试初始化原实例 (${row.uuid})`, { level: 'action', action: true, checked: true });
+        } else {
+          await this.message(id, `等待实例状态变化：${row.status} / ${row.start_mode || '模式未知'}`, { logKey: `state-${row.status}-${row.start_mode || ''}`, checked: true });
+        }
       } catch (error) {
         await this.patch(id, (t, s) => {
+          const now = this.now();
+          if (!checked) { t.checks = (t.checks || 0) + 1; t.lastCheckAt = now; }
           t.errors = (t.errors || 0) + 1;
           const base = s.settings.intervalSeconds * 1000;
-          t.nextAt = this.now() + Math.min(300000, base * 2 ** Math.min(t.errors - 1, 5));
-          const text = error.message || '发生异常，稍后重试';
-          if (t.message !== text) { s.logs.unshift({ at: this.now(), text: `${t.name}：${text}` }); s.logs = s.logs.slice(0, 100); }
-          t.message = text;
+          const backoff = Math.min(300000, base * 2 ** Math.min(t.errors - 1, 5));
+          const waitMs = Math.max(backoff, error.retryAfterMs || 0);
+          t.nextAt = now + waitMs;
+          t.lastErrorCode = error.code || 'Error';
+          t.lastErrorAt = now;
+          if (error.rateLimited) {
+            t.rateLimitedUntil = t.nextAt;
+            t.rateLimitCount = (t.rateLimitCount || 0) + 1;
+          }
+          const raw = error.message || '发生异常，稍后重试';
+          const detail = `${raw}${error.path ? ` [${error.path}]` : ''}${error.uncertain ? '（结果不确定，暂不重复提交）' : ''}；连续失败 ${t.errors} 次，${Math.ceil(waitMs / 1000)} 秒后重试（${formatClock(t.nextAt)}）`;
+          t.message = `${raw}；${Math.ceil(waitMs / 1000)} 秒后重试`;
+          t.lastError = detail;
+          t.lastLogKey = `err-${error.code || 'Error'}`; t.lastLogAt = now;
+          pushLog(s, error.rateLimited ? 'limit' : 'error', detail, { task: t.name, code: error.code || 'Error' }, now);
         });
       }
     }
@@ -430,8 +577,9 @@
   // 无需构建即可在 Node 中测试业务逻辑；浏览器执行从此处开始。
   if (typeof module === 'object' && module.exports) {
     module.exports = { Api, ApiError, Engine, fresh, compareVersion, matchesMachine, sortMachines, createPayload,
-      cloneSourceConfig, cloneTargetConfig, clonePayload, cloneDataReady, applyCloneFilters, hasEnoughGpu,
-      groupRegions, regionalGpuOptions, availableDrivers, instanceDisplay, flattenImages, isGpuRunning, serverChanUrl, validateNew }; return;
+      cloneSourceConfig, cloneTargetConfig, cloneDefaults, clonePayload, cloneDataReady, applyCloneFilters, hasEnoughGpu,
+      groupRegions, regionalGpuOptions, availableDrivers, instanceDisplay, flattenImages, isGpuRunning,
+      parseRetryAfter, isRateLimit, serverChanUrl, validateNew }; return;
   }
   if (window.top !== window.self || document.getElementById('autodl-helper-host')) return;
   function session() {
@@ -495,11 +643,12 @@
       if (!event.server && settings.serverChan && settings.sendKey && event.nextAt <= Date.now()) {
         try {
           await sendServer(settings.sendKey, title, `${text}\n\n任务：${event.taskName}\n\n[查看实例](https://www.autodl.com/console/instance/list)`);
-          await update(s => { const e = s.events.find(e => e.id === event.id); if (e) { e.server = true; e.error = ''; } });
+          await update(s => { const e = s.events.find(e => e.id === event.id); if (e) { e.server = true; e.error = ''; }
+            pushLog(s, 'success', 'Server酱微信通知已发送', { task: event.taskName }); });
         } catch (error) {
           await update(s => { const e = s.events.find(e => e.id === event.id); if (e) {
             e.serverAttempts++; e.nextAt = Date.now() + Math.min(3600000, 60000 * 2 ** Math.min(e.serverAttempts, 6)); e.error = error.message;
-          } });
+          } pushLog(s, 'warn', `Server酱通知失败：${error.message}，稍后退避重试`, { task: event.taskName }); });
         }
       }
     }
@@ -514,11 +663,19 @@
       await navigator.locks.request(`${KEY}-runner`, { ifAvailable: true }, async lock => {
         runner = !!lock; renderTasks(); if (!lock) return;
         if ((read().nextCycleAt || 0) > Date.now()) return;
-        await update(s => { s.nextCycleAt = Date.now() + s.settings.intervalSeconds * 1000; });
+        const started = Date.now(), hadActive = read().tasks.some(active);
+        await update(s => { s.nextCycleAt = started + s.settings.intervalSeconds * 1000; });
         await engine.tick(); await dispatchEvents();
-        await update(s => { s.nextCycleAt = Date.now() + s.settings.intervalSeconds * 1000; });
+        const finished = Date.now();
+        await update(s => {
+          if (hadActive) { s.lastCycleAt = finished; s.lastCycleDurationMs = finished - started; s.cycleCount = (s.cycleCount || 0) + 1; }
+          s.lastCycleError = ''; s.nextCycleAt = finished + s.settings.intervalSeconds * 1000;
+        });
       });
-    } catch (error) { notice(error.message); }
+    } catch (error) {
+      notice(error.message);
+      try { await update(s => { s.lastCycleError = error.message; pushLog(s, 'error', `轮询异常：${error.message}`); }); } catch {}
+    }
     finally { busy = false; loopTimer = setTimeout(loop, Math.max(1, Number(read().settings.intervalSeconds) || 10) * 1000); }
   }
 
@@ -564,6 +721,7 @@
     .section-title + .muted{margin:0 0 10px}.section-footer{border-top:1px solid #e1e8f2;padding-top:12px;margin-top:12px}.section-footer button{width:100%;padding:9px}.picker-title{color:#4d5f7a;font-size:12px}
     @media(max-width:520px){.grid{grid-template-columns:1fr;gap:0}.panel{right:12px;padding:14px}.top{top:-14px;margin:-14px -14px 10px;padding:14px 14px 0}}
     .instance-option{background:#fff;border:1px solid #e1e8f2;border-radius:9px;padding:10px;gap:4px}.instance-detail{display:flex;flex-direction:column;gap:3px;min-width:0}.instance-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px}.state-badge{border-radius:5px;padding:1px 7px;background:#edf1f6;color:#61728c}.state-running{background:#e5f6eb;color:#18723b}.state-shutdown{background:#fdebed;color:#b32939}.driver-choices{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin:10px 0}.driver-choices label.check{display:flex;align-items:center;gap:8px;margin:0;padding:8px 10px;min-height:38px;background:#fff;border:1px solid #d5dfeb;border-radius:7px;font-variant-numeric:tabular-nums}.driver-choices input[type=checkbox]{flex:none;margin:0}.driver-choices label:has(input:checked){background:#e8efff;border-color:#a7bff5}
+    .log-list{display:flex;flex-direction:column;gap:6px;margin-top:10px}.log-item{border:1px solid #e1e8f2;border-radius:8px;padding:7px 9px;background:#fff;font:12px/1.55 ui-monospace,monospace;overflow-wrap:anywhere}.log-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px;color:#61728c}.log-text{white-space:pre-wrap;color:#24334a}.log-badge{border-radius:4px;padding:0 5px;font:11px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-weight:600;background:#edf1f6;color:#61728c}.log-action{background:#e8efff;color:#225bd6}.log-success{background:#e5f6eb;color:#18723b}.log-limit{background:#fff3d9;color:#9a5700}.log-warn{background:#fff6e0;color:#8a5a00}.log-error{background:#fdebed;color:#b32939}.log-item-limit{border-color:#f0cf8e;background:#fffcf4}.log-item-error{border-color:#f0b8bf;background:#fff8f9}.log-alert{border-radius:7px;padding:7px 9px;margin:8px 0;font-size:12px}.log-task{background:#fff;border:1px solid #e1e8f2;border-radius:8px;padding:8px 10px;margin-top:8px;font-size:12px}.log-filters{display:flex;gap:6px;flex-wrap:wrap}
   `);
   const panel = el('section', { class: 'panel', hidden: true });
   const launcher = button('AutoDL 抢卡', () => { panel.hidden = !panel.hidden; renderTasks(); }, 'launcher primary');
@@ -586,6 +744,72 @@
     el('header', { class: 'head' }, el('strong', {}, 'AutoDL 抢卡助手'), button('收起', () => { panel.hidden = true; })),
     el('div', { class: 'muted' }, '普通容器实例 · 按量计费 · 保持本页面打开'), statusLine, noticeBox, tabs), ...Object.values(views));
   root.append(style, panel, launcher);
+  let logFilter = 'all', lastLogSig = '';
+  const LOG_LABELS = { info: '信息', action: '动作', success: '成功', limit: '限流', warn: '警告', error: '错误' };
+  const LOG_FILTERS = [['all', '全部'], ['action', '动作'], ['limit', '限流'], ['error', '异常']];
+  const matchLogFilter = (entry, filter) => filter === 'all' || (filter === 'action' ? ['action', 'success'].includes(entry.level) : filter === 'limit' ? entry.level === 'limit' : ['error', 'warn'].includes(entry.level));
+  const logSummaryBody = el('div');
+  const logFilterButtons = Object.fromEntries(LOG_FILTERS.map(([key, labelText]) => [key, button(labelText, () => { logFilter = key; renderTasks(); })]));
+  const logClearBtn = button('清空日志', safeAction(async () => { await update(st => { st.logs = []; }); }));
+  const logList = el('div', { class: 'log-list' });
+  views.logs.append(section(null, '运行状态', null, logSummaryBody),
+    el('div', { class: 'bar' }, el('div', { class: 'log-filters' }, ...Object.values(logFilterButtons)), logClearBtn),
+    logList);
+  function renderLogs(s, current) {
+    const now = Date.now(), logs = Array.isArray(s.logs) ? s.logs : [];
+    const activeTasks = current.filter(active);
+    const runnerText = !session().token ? '未登录，暂停监控' : !activeTasks.length ? '无待完成任务' : runner ? '此页面执行监控' : '等待执行轮次 / 其他页面监控';
+    const cycleText = s.cycleCount ? `第 ${s.cycleCount} 轮 · 最近 ${formatClock(s.lastCycleAt)}（${s.lastCycleDurationMs || 0}ms） · 下次 ${formatClock(s.nextCycleAt)}` : '尚无监控轮次';
+    const summaryNodes = [el('div', { class: 'muted' }, `${runnerText} · ${cycleText}`)];
+    const limited = activeTasks.filter(t => (t.rateLimitedUntil || 0) > now);
+    const errored = activeTasks.filter(t => (t.errors || 0) > 0 && (t.rateLimitedUntil || 0) <= now);
+    if (limited.length) {
+      const nextUntil = Math.max(...limited.map(t => t.rateLimitedUntil));
+      summaryNodes.push(el('div', { class: 'log-alert log-limit' }, `限流退避中：${limited.map(t => `${t.name}（${t.lastErrorCode || '限流'}）`).join('、')} · 预计 ${formatClock(nextUntil)} 恢复（剩 ${Math.max(1, Math.ceil((nextUntil - now) / 1000))} 秒）`));
+    }
+    if (errored.length) {
+      summaryNodes.push(el('div', { class: 'log-alert log-error' }, `异常退避中：${errored.map(t => `${t.name}（${t.lastErrorCode || '错误'}，连续 ${t.errors} 次）`).join('、')}`));
+    }
+    if (s.lastCycleError) summaryNodes.push(el('div', { class: 'log-alert log-error' }, `轮询异常：${s.lastCycleError}`));
+    for (const t of activeTasks) {
+      const isLimited = (t.rateLimitedUntil || 0) > now;
+      const isErrored = !isLimited && (t.errors || 0) > 0;
+      const badgeCls = isLimited ? 'log-limit' : isErrored ? 'log-error' : t.intent ? 'log-warn' : 'log-action';
+      const badgeText = isLimited ? '限流退避' : isErrored ? '错误退避' : t.intent ? '等待核对' : '监控中';
+      const waitText = (t.nextAt || 0) > now ? ` · 下次 ${formatClock(t.nextAt)}（剩 ${Math.max(1, Math.ceil((t.nextAt - now) / 1000))}s）` : '';
+      const limitText = t.rateLimitCount ? ` · 限流 ${t.rateLimitCount} 次` : '';
+      summaryNodes.push(el('div', { class: 'log-task' },
+        el('div', { class: 'bar' }, el('strong', {}, t.name), el('span', { class: `log-badge ${badgeCls}` }, badgeText)),
+        el('div', { class: 'muted' }, `检查 ${t.checks || 0} 次 · 动作 ${t.actions || 0} 次 · 最近 ${formatClock(t.lastCheckAt)}${waitText}${limitText}`),
+        el('div', {}, t.message || '等待首次检查')));
+    }
+    logSummaryBody.replaceChildren(...summaryNodes);
+    for (const [key, labelText] of LOG_FILTERS) {
+      const n = logs.filter(l => matchLogFilter(l, key)).length;
+      const btn = logFilterButtons[key];
+      btn.textContent = `${labelText} (${n})`;
+      btn.classList.toggle('selected', logFilter === key);
+    }
+    logClearBtn.disabled = !logs.length;
+    const sig = `${logFilter}|${logs.length}|${logs[0]?.at || 0}|${logs[0]?.text || ''}`;
+    if (sig === lastLogSig) return;
+    lastLogSig = sig;
+    const filtered = logs.filter(l => matchLogFilter(l, logFilter));
+    const items = [];
+    if (!filtered.length) items.push(el('p', { class: 'muted' }, logs.length ? '当前筛选无日志' : '暂无日志'));
+    for (const l of filtered) {
+      const level = LOG_LABELS[l.level] ? l.level : 'info';
+      const itemCls = level === 'limit' ? 'log-item log-item-limit' : level === 'error' ? 'log-item log-item-error' : 'log-item';
+      items.push(el('div', { class: itemCls },
+        el('div', { class: 'log-head' },
+          el('span', { class: `log-badge log-${level}` }, LOG_LABELS[level]),
+          l.code ? el('span', {}, `[${l.code}]`) : null,
+          l.task ? el('strong', {}, l.task) : null,
+          el('span', {}, formatDateTime(l.at))),
+        el('div', { class: 'log-text' }, l.text)));
+    }
+    logList.replaceChildren(...items);
+  }
   function renderTasks() {
     const s = read(), account = session().account;
     const current = s.tasks.filter(t => t.account === account);
@@ -601,6 +825,7 @@
       if (active(t)) actions.append(button('取消任务', safeAction(async () => {
         await update(s => { const task = s.tasks.find(x => x.id === t.id); if (active(task)) {
           task.status = 'cancelled'; task.message = task.intent ? '已取消，已发送创建请求请核对控制台' : '已由你取消';
+          pushLog(s, 'warn', task.intent ? '任务已取消；创建请求已发出，请核对控制台' : '任务已由用户取消', { task: task.name });
         } });
       }), 'danger'));
       else actions.append(button('移除记录', safeAction(async () => {
@@ -624,7 +849,7 @@
     }
     const foreign = s.tasks.filter(t => t.account !== account && active(t)).length;
     if (foreign) views.tasks.append(el('p', { class: 'muted' }, `其他账号有 ${foreign} 个待完成任务；切回对应账号后自动继续。`));
-    views.logs.replaceChildren(...s.logs.map(l => el('div', { class: 'log' }, `${new Date(l.at).toLocaleString()} ${l.text}`)));
+    renderLogs(s, current);
   }
   onState = renderTasks;
   GM_addValueChangeListener(KEY, () => renderTasks());
@@ -664,26 +889,23 @@
     if (!rows.length) instanceList.append(el('p', {}, '当前账号没有普通容器实例'));
     refreshCloneEditor();
   }
-  const existingMode = el('select', {}, el('option', { value: 'existing' }, '原实例开机'),
-    el('option', { value: 'clone' }, '优先原实例开机，必要时克隆（含数据盘）'));
-  const clonePanel = el('div', { hidden: true });
-  existingMode.addEventListener('change', () => refreshCloneEditor());
+  const clonePanel = el('div');
   views.existing.append(section(null, '选择已有实例', '可多选目标，每个实例都需要成功。',
     instanceList),
-    section(null, '开始抢开机', '等待空闲 GPU 时保持无卡模式运行。克隆模式同样优先监控原实例：本机能开就直接开；本机卡数不足或明确开机失败时，才使用同地区克隆备用路径。任一路径成功后任务结束。',
-    label('开机方式', existingMode), clonePanel,
+    section(null, '开始抢开机', '优先监控原实例：本机能开就直接开（无卡模式先关机）；本机卡数不足或明确开机失败时，才使用同地区克隆备用路径（含系统盘与数据盘）。任一路径成功后任务结束。',
+    clonePanel,
     button('启动所选实例抢卡', safeAction(async () => {
       if (!selectedInstances.size) throw new Error('请先选择实例');
       const account = session().account;
       if (!account) throw new Error('请先登录 AutoDL');
       const rows = [...selectedInstances.values()];
-      const targetFilters = existingMode.value === 'clone' ? readCloneFilters() : null;
+      const targetFilters = readCloneFilters();
       await update(s => { for (const r of rows) {
         if (s.tasks.some(t => t.account === account && active(t) && (t.sourceUuid || t.instanceUuid) === r.uuid)) continue;
-        const id = uid(), cloning = existingMode.value === 'clone';
-        s.tasks.push({ id, kind: existingMode.value, name: `${cloning ? '本机优先：' : ''}${r.name || r.uuid}`, account,
-          ...(cloning ? { sourceUuid: r.uuid, marker: `ADLH-${id}`, targetFilters } : { instanceUuid: r.uuid }),
-          status: 'active', createdAt: Date.now(), message: cloning ? '等待克隆（含数据盘）' : '等待抢开机', nextAt: 0 });
+        const id = uid(), name = `本机优先：${r.name || r.uuid}`;
+        s.tasks.push({ id, kind: 'clone', name, account, sourceUuid: r.uuid, marker: `ADLH-${id}`, targetFilters,
+          status: 'active', createdAt: Date.now(), message: '等待原实例开机或克隆（含数据盘）', nextAt: 0 });
+        pushLog(s, 'info', '已创建任务，开始监控（原实例优先，备用克隆）', { task: name });
       } });
       enableSound().catch(() => {}); show('tasks'); loop();
     }), 'primary')));
@@ -701,9 +923,11 @@
         button('↓', () => { if (i < selected.length - 1) { [selected[i + 1], selected[i]] = [selected[i], selected[i + 1]]; render(); } }))));
     }
     return { node: el('div', {}, el('div', { class: 'picker-title' }, title), available, ordered), get: () => clone(selected),
-      setOptions(list) {
+      setOptions(list, defaultIds = null) {
         options = list;
-        const refreshed = selected.map(s => list.find(o => o.id === s.id)).filter(Boolean);
+        const refreshed = defaultIds
+          ? defaultIds.map(id => list.find(o => o.id === id)).filter(Boolean)
+          : selected.map(s => list.find(o => o.id === s.id)).filter(Boolean);
         selected.splice(0, selected.length, ...refreshed); render(); onChange();
       } };
   }
@@ -830,8 +1054,12 @@
       validateNew(c);
       const account = session().account; if (!account) throw new Error('请先登录 AutoDL');
       const id = uid();
-      await update(s => { s.tasks.push({ id, marker: `ADLH-${id}`, kind: 'new', name: taskName.value.trim() || `新实例任务 ${s.tasks.length + 1}`,
-        account, config: c, status: 'active', createdAt: Date.now(), nextAt: 0, message: '等待空闲 GPU' }); });
+      await update(s => {
+        const name = taskName.value.trim() || `新实例任务 ${s.tasks.length + 1}`;
+        s.tasks.push({ id, marker: `ADLH-${id}`, kind: 'new', name,
+          account, config: c, status: 'active', createdAt: Date.now(), nextAt: 0, message: '等待空闲 GPU' });
+        pushLog(s, 'info', `已创建任务，目标 ${c.gpus.join(' → ')} × ${c.gpuCount}（${c.regions.map(r => r.name).join(' → ')}）`, { task: name });
+      });
       enableSound().catch(() => {}); show('tasks'); loop();
     }), 'primary');
   function refreshNewForm() {
@@ -890,29 +1118,37 @@
     cloneDriverHint.textContent = versions.length ? `已加载 ${versions.length} 个驱动版本，指定版本可多选。` : '暂无有效驱动版本，可选择“不限制”。';
   }
   function refreshCloneEditor() {
-    clonePanel.hidden = existingMode.value !== 'clone';
     const rows = [...selectedInstances.values()];
-    const key = clonePanel.hidden ? '' : `${session().account}|${rows.map(r => `${r.uuid}:${r.region_sign}`).sort().join('|')}`;
+    const key = `${session().account}|${rows.map(r => `${r.uuid}:${r.region_sign}`).sort().join('|')}`;
     if (key === cloneScopeKey) return;
     cloneScopeKey = key; cloneScopeGeneration++; cloneScopeReady = false;
     cancelAuto('clone-gpus'); cloneGpuPicker.setOptions([]); cloneRegions = [];
-    if (clonePanel.hidden || !rows.length) { cloneScopeHint.textContent = '请先选择源实例，地区固定为源实例地区。'; return; }
+    cloneMinExpand.value = '0'; cloneExpand.value = '0';
+    if (!rows.length) { cloneScopeHint.textContent = '请先选择源实例，地区固定为源实例地区。'; return; }
     cloneScopeHint.textContent = '正在自动加载源实例地区的 GPU…';
     autoLoad('clone-gpus', loadCloneGpus);
   }
   async function loadCloneGpus() {
     const generation = cloneScopeGeneration, account = session().account, sources = [...selectedInstances.values()];
-    if (!sources.length || clonePanel.hidden) return;
+    if (!sources.length) return;
     const regions = groupRegions(await api.regions(account));
     const selected = sources.map(source => regions.find(r => r.signs.includes(source.region_sign)));
     if (selected.some(r => !r)) throw new Error('无法确定源实例地区，暂不允许克隆');
     const uniqueRegions = [...new Map(selected.map(r => [r.id, r])).values()];
-    const [catalog, ...regional] = await Promise.all([api.call('/api/v1/machine/gpu_type', undefined, account),
-      ...uniqueRegions.map(r => api.call('/api/v1/machine/region/gpu_type', { region_sign_list: r.signs }, account))]);
+    const [catalog, regional, snapshots] = await Promise.all([
+      api.call('/api/v1/machine/gpu_type', undefined, account),
+      Promise.all(uniqueRegions.map(r => api.call('/api/v1/machine/region/gpu_type', { region_sign_list: r.signs }, account))),
+      Promise.all(sources.map(source => api.snapshot(source.uuid, account).catch(() => null)))
+    ]);
     if (generation !== cloneScopeGeneration || account !== session().account) return;
     const common = regional.map(rows => new Set(regionalGpuOptions(rows, catalog).map(g => g.id)));
+    const options = catalog.filter(g => common.every(set => set.has(g.gpu_name))).map(g => ({ ...g, id: g.gpu_name, name: g.gpu_name }));
+    const snapMap = Object.fromEntries(sources.map((source, i) => [source.uuid, snapshots[i]]));
+    const defaults = cloneDefaults(sources, snapMap, options);
     cloneRegions = uniqueRegions; cloneScopeReady = true;
-    cloneGpuPicker.setOptions(catalog.filter(g => common.every(set => set.has(g.gpu_name))).map(g => ({ ...g, id: g.gpu_name, name: g.gpu_name })));
+    cloneMinExpand.value = String(defaults.minExpandGb);
+    cloneExpand.value = String(defaults.expandGb);
+    cloneGpuPicker.setOptions(options, defaults.gpuIds);
     cloneScopeHint.textContent = `地区固定：${uniqueRegions.map(r => r.name).join('、')}。${common.length > 1 ? '仅列出各源地区共同支持的卡型；每个任务在自己的源地区克隆。' : '可选择该地区的其他卡型，暂时无空闲卡的型号也能监控。'}`;
   }
   function readCloneFilters() {
