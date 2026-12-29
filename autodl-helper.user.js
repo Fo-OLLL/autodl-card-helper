@@ -2,6 +2,7 @@
 // @name         AutoDL 抢卡助手
 // @namespace    autodl-card-helper
 // @version      0.3.10
+// @author       hysltway
 // @homepageURL  https://github.com/hysltway/autodl-card-helper
 // @supportURL   https://github.com/hysltway/autodl-card-helper/issues
 // @updateURL    https://raw.githubusercontent.com/hysltway/autodl-card-helper/main/autodl-helper.user.js
