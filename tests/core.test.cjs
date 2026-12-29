@@ -2,8 +2,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Api, ApiError, Engine, fresh, compareVersion, sortMachines, createPayload, groupRegions,
-  flattenImages, regionalGpuOptions, availableDrivers, instanceDisplay, cloneSourceConfig, clonePayload, cloneDataReady, applyCloneFilters,
-  isGpuRunning, hasEnoughGpu, serverChanUrl, validateNew } = require('../autodl-helper.user.js');
+  flattenImages, regionalGpuOptions, formatPriceRange, extractGpuPriceTiers, availableDrivers, instanceDisplay, cloneSourceConfig, cloneDefaults, clonePayload, cloneDataReady, applyCloneFilters,
+  isGpuRunning, hasEnoughGpu, parseRetryAfter, isRateLimit, pushLog, serverChanUrl, validateNew } = require('../autodl-helper.user.js');
 const copy = x => JSON.parse(JSON.stringify(x));
 const GB = 1024 ** 3;
 const config = () => ({ gpus: ['RTX 4090D', 'RTX 4090'], regions: [{ name: '北京', signs: ['bj'] }, { name: '西北', signs: ['west'] }],
@@ -35,6 +35,22 @@ const sourceSnapshot = () => ({ expand_data_disk_size: 100 * GB,
   machine_info_snapshot: { gpu_name: 'RTX 4090D', max_instance_disk_size: 100 * GB },
   image: { image_type: 'public', image_name: 'base', chip_corp: 'nvidia', cpu_arch: 'x86', cuda_version: '12.1' } });
 const cloneTask = () => ({ id: 'clone', marker: 'ADLH-clone', name: '克隆任务', kind: 'clone', sourceUuid: 'src', account: 'account', status: 'active' });
+test('克隆默认值自动提取所选实例卡型和最大额外扩容，快照缺失时回退列表字段', () => {
+  const options = ['RTX 4090D', 'RTX 4090'].map(id => ({ id, name: id }));
+  const sources = [
+    { uuid: 's1', snapshot_gpu_alias_name: 'RTX 4090D', expand_data_disk_size: 50 * GB },
+    { uuid: 's2', snapshot_gpu_alias_name: 'RTX 5090', expand_data_disk_size: 120 * GB }
+  ];
+  const d = cloneDefaults(sources, {
+    s1: { machine_info_snapshot: { gpu_name: 'RTX 4090D' }, expand_data_disk_size: 80 * GB },
+    s2: null
+  }, options);
+  assert.deepEqual(d.gpuIds, ['RTX 4090D']);
+  assert.equal(d.minExpandGb, 120);
+  assert.equal(d.expandGb, 120);
+  const zero = cloneDefaults([{ uuid: 's0', snapshot_gpu_alias_name: 'RTX 4090', expand_data_disk_size: 0 }], { s0: { expand_data_disk_size: 0 } }, options);
+  assert.deepEqual(zero, { gpuIds: ['RTX 4090'], minExpandGb: 0, expandGb: 0 });
+});
 test('克隆请求强制复制数据盘，目标盘至少与源盘同大，源 UUID 不被替换', () => {
   const t = cloneTask();
   t.config = cloneSourceConfig(sourceRow(), sourceSnapshot(), [{ data_center: 'west', region_name: '西北', region_sign: 'west', visible: 'all', used_for: 'all' }]);
@@ -210,22 +226,61 @@ test('创建请求使用当前网页 base_image_uuid、按量计费、扩容字�
   assert.equal(createPayload(t, machine()).instance_info.private_image_uuid, 'mine');
   assert.equal(createPayload(t, machine()).instance_info.base_image_uuid, '');
 });
-test('实时地区分组和基础镜像树展开', () => {
-  assert.deepEqual(groupRegions([{ region_sign: 'w1', data_center: 'west', region_name: '西北', visible: 'all', used_for: 'all' },
-    { region_sign: 'w2', data_center: 'west', region_name: '西北', visible: 'all', used_for: 'all' },
-    { region_sign: 'vip', data_center: 'private', visible: 'enterprise', used_for: 'all' }])[0].signs, ['w1', 'w2']);
+test('实时地区分组保持接口原始顺序，基础镜像树展开', () => {
+  assert.deepEqual(groupRegions([{ region_sign: 'w1', data_center: 'west', region_name: '西北B区', visible: 'all', used_for: 'all' },
+    { region_sign: 'w2', data_center: 'west', region_name: '西北B区', visible: 'all', used_for: 'all' },
+    { region_sign: 'b2', data_center: 'bj-b', region_name: '北京B区', visible: 'all', used_for: 'all' },
+    { region_sign: 'b1', data_center: 'bj-a', region_name: '北京A区', visible: 'all', used_for: 'all' },
+    { region_sign: 'vip', data_center: 'private', visible: 'enterprise', used_for: 'all' }]).map(r => [r.name, r.signs]),
+    [['西北B区', ['w1', 'w2']], ['北京B区', ['b2']], ['北京A区', ['b1']]]);
   assert.equal(flattenImages([{ label_name: 'PyTorch', children: [{ label_name: '2.5', children: [
     { label_name: { uuid: 'image', v: '12.4', cpu_arch: 'x86', chip_corp: 'nvidia' } } ] }] }])[0].name, 'PyTorch / 2.5 / 12.4');
 });
+test('按会员等级提取按量 GPU 价位档位并支持分型号按价筛选', () => {
+  const rows = [
+    { gpu_name: 'vGPU-32GB', payg: true, payg_price: 1660, machine_sku_info: [{ type: 'payg', current_price: 1660, level_config: [{ level_name: 'normal_user', discounted_price: 1660 }, { level_name: 'member_user', discounted_price: 1577 }] }] },
+    { gpu_name: 'RTX 4090', payg: true, payg_price: 1980, machine_sku_info: [{ type: 'payg', current_price: 1980, level_config: [{ level_name: 'member_user', discounted_price: 1881 }] }] },
+    { gpu_name: 'RTX 4090', payg: true, payg_price: 2190, machine_sku_info: [{ type: 'payg', current_price: 2190, level_config: [{ level_name: 'member_user', discounted_price: 2080 }] }] },
+    { gpu_name: 'RTX 3090', payg: true, payg_price: 1560 },
+    { gpu_name: 'RTX 3080', payg: false, payg_price: 1140 },
+    { gpu_name: 'H800', payg: true, payg_price: 10500, machine_sku_info: [{ type: 'payg', current_price: 10500, level_config: [{ level_name: 'member_user', discounted_price: 9975 }] }] },
+    { gpu_name: 'L20', payg: true, payg_price: 0, machine_sku_info: [{ type: 'payg', current_price: 0, level_config: [{ level_name: 'member_user', discounted_price: 0 }] }] }
+  ];
+  assert.deepEqual(extractGpuPriceTiers(rows, 'member_user'), {
+    'vGPU-32GB': [158],
+    'RTX 4090': [188, 208],
+    'RTX 3090': [156],
+    'H800': [998]
+  });
+  assert.deepEqual(extractGpuPriceTiers(rows, 'normal_user'), {
+    'vGPU-32GB': [166],
+    'RTX 4090': [198, 219],
+    'RTX 3090': [156],
+    'H800': [1050]
+  });
+  assert.equal(formatPriceRange([188, 208]), '¥1.88–2.08/时');
+  assert.equal(formatPriceRange([998]), '¥9.98/时');
+  const cheap4090 = machine({ machine_id: 'cheap', gpu_name: 'RTX 4090', payg_price: 1980, machine_sku_info: [{ type: 'payg', current_price: 1980, level_config: [{ level_name: 'member_user', discounted_price: 1882 }] }] });
+  const dear4090 = machine({ machine_id: 'dear', gpu_name: 'RTX 4090', payg_price: 2190, machine_sku_info: [{ type: 'payg', current_price: 2190, level_config: [{ level_name: 'member_user', discounted_price: 2080 }] }] });
+  const noPrice4090 = machine({ machine_id: 'noprice', gpu_name: 'RTX 4090' });
+  const otherGpu = machine({ machine_id: 'other', gpu_name: 'RTX 4090D' });
+  const filtered = { ...config(), memberLevel: 'member_user', gpuPrices: { 'RTX 4090': [188] } };
+  assert.deepEqual(sortMachines([cheap4090, dear4090, noPrice4090, otherGpu], filtered).map(m => m.machine_id), ['other', 'cheap']);
+  assert.deepEqual(sortMachines([cheap4090, dear4090, noPrice4090, otherGpu], { ...config(), memberLevel: 'member_user', gpuPrices: {} }).map(m => m.machine_id), ['other', 'cheap', 'dear', 'noprice']);
+  const cloneBase = cloneSourceConfig(sourceRow(), sourceSnapshot(), [{ data_center: 'west', region_name: '西北', region_sign: 'west', visible: 'all', used_for: 'all' }]);
+  const applied = applyCloneFilters(cloneBase, { gpus: ['RTX 4090'], gpuCount: 1, minExpandGb: 0, expandGb: 0, driver: { mode: 'any', value: '' }, memberLevel: 'member_user', gpuPrices: { 'RTX 4090': [188] } });
+  assert.deepEqual(applied.gpuPrices, { 'RTX 4090': [188] });
+  assert.equal(applied.memberLevel, 'member_user');
+});
 test('地区 GPU 仅展示当地型号，保留零空闲型号并合并架构信息', () => {
-  const catalog = ['RTX 4090', 'RTX 4090D', 'RTX 5090', 'CPU'].map(gpu_name => ({
+  const catalog = ['vGPU-32GB', 'RTX 4090D', 'H800', 'H20-NVLink', 'RTX 4090', 'RTX 3090', 'RTX 5090', 'CPU'].map(gpu_name => ({
     gpu_name, chip_corp: gpu_name === 'CPU' ? 'cpu' : 'nvidia', cpu_arch: 'x86'
   }));
-  const result = regionalGpuOptions([{ 'RTX 4090': { idle: 0 } }, { 'RTX 4090D': { idle: 2 } },
-    { 'RTX 4090': { idle: 1 }, CPU: {} }], catalog);
-  assert.deepEqual(result.map(g => g.id), ['RTX 4090', 'RTX 4090D']);
-  assert.equal(result[0].cpu_arch, 'x86');
-  assert.equal(result[0].chip_corp, 'nvidia');
+  const result = regionalGpuOptions([{ 'RTX 4090': { idle: 0 }, 'vGPU-32GB': { idle: 1 } }, { 'RTX 4090D': { idle: 2 }, H800: { idle: 0 } },
+    { 'H20-NVLink': { idle: 1 }, 'RTX 3090': { idle: 1 }, 'RTX 4090': { idle: 1 }, CPU: {} }], catalog);
+  assert.deepEqual(result.map(g => g.id), ['H20-NVLink', 'H800', 'RTX 3090', 'RTX 4090', 'RTX 4090D', 'vGPU-32GB']);
+  assert.equal(result.find(g => g.id === 'RTX 4090').cpu_arch, 'x86');
+  assert.equal(result.find(g => g.id === 'RTX 4090').chip_corp, 'nvidia');
   assert.deepEqual(regionalGpuOptions([], catalog), []);
   assert.throws(() => regionalGpuOptions({}, catalog));
 });
@@ -391,4 +446,95 @@ test('任务配置拒绝空镜像、非法数量和驱动版本', () => {
   for (const change of [{ gpuCount: 0 }, { expandGb: -1 }, { image: null }, { driver: { mode: 'minimum', value: 'oops' } }]) {
     assert.throws(() => validateNew({ ...config(), ...change }));
   }
+});
+test('限流响应解析 Retry-After、接口路径和响应体信息，超时与网络异常分开标识', async () => {
+  assert.equal(parseRetryAfter('45', 1000), 45000);
+  assert.equal(parseRetryAfter('9999', 1000), 600000);
+  assert.equal(parseRetryAfter(new Date(31000).toUTCString(), 1000), 30000);
+  assert.equal(isRateLimit('TooManyRequests', ''), true);
+  assert.equal(isRateLimit('Error', '操作过于频繁，请稍后再试'), true);
+  assert.equal(isRateLimit('GpuUnavailable', '库存不足'), false);
+  const limited = new Api(() => ({ token: 't', account: 'a', appVersion: '1' }), async () => ({
+    ok: false, status: 429, headers: { get: k => k === 'Retry-After' ? '45' : null },
+    text: async () => JSON.stringify({ code: 'RateLimit', msg: '请求过于频繁' })
+  }));
+  await assert.rejects(limited.powerOn('u1', 'a'), e =>
+    e.rateLimited === true && e.uncertain === false && e.retryAfterMs === 45000 &&
+    e.code === 'HTTP429/RateLimit' && e.path === '/api/v1/instance/power_on' && e.message.includes('限流'));
+  const timeoutApi = new Api(() => ({ token: 't', account: 'a', appVersion: '1' }), async () => {
+    const err = new Error('aborted'); err.name = 'AbortError'; throw err;
+  });
+  await assert.rejects(timeoutApi.powerOn('u1', 'a'), e => e.code === 'Timeout' && e.uncertain === true);
+});
+test('日志记录动作、限流退避与恢复，高频重复等待按心跳节流避免刷屏', async () => {
+  let fail = new ApiError('触发限流 HTTP 429', 'HTTP429', false, { path: '/api/v1/instance', rateLimited: true, retryAfterMs: 45000 });
+  const f = fixture([newTask('log-1')], {
+    machines: async () => { if (fail) throw fail; return [machine({ gpu_idle_num: 1 })]; }
+  });
+  await f.engine.tick();
+  let t = f.read().tasks[0];
+  assert.equal(t.checks, 1); assert.equal(t.errors, 1); assert.equal(t.rateLimitCount, 1);
+  assert.equal(t.rateLimitedUntil, 100000 + 45000);
+  assert.equal(f.read().logs[0].level, 'limit');
+  assert.equal(f.read().logs[0].code, 'HTTP429');
+  assert.match(f.read().logs[0].text, /\/api\/v1\/instance/);
+  assert.match(f.read().logs[0].text, /45 秒后重试/);
+  fail = null;
+  f.advance(45000); await f.engine.tick();
+  t = f.read().tasks[0];
+  assert.equal(t.errors, 0); assert.equal(t.rateLimitedUntil, 0); assert.equal(t.checks, 2);
+  assert.match(t.message, /目标库存返回 1 台，符合条件 0 台/);
+  assert.ok(f.read().logs.some(l => l.text.includes('恢复正常')));
+  const countBefore = f.read().logs.length;
+  for (let i = 0; i < 5; i++) { f.advance(5000); await f.engine.tick(); }
+  assert.equal(f.read().tasks[0].checks, 7);
+  assert.equal(f.read().logs.length, countBefore);
+  f.advance(60000); await f.engine.tick();
+  assert.equal(f.read().logs.length, countBefore + 1);
+  assert.match(f.read().logs[0].text, /已检查 8 次/);
+  const cloneRateLimited = fixture([cloneTask()], {
+    instances: async () => [sourceRow()],
+    machineDetail: async () => ({ gpu_idle_num: 2 }),
+    powerOn: async () => { throw new ApiError('触发限流 HTTP 429', 'HTTP429', false, { path: '/api/v1/instance/power_on', rateLimited: true, retryAfterMs: 30000 }); }
+  });
+  await cloneRateLimited.engine.tick();
+  assert.equal(cloneRateLimited.calls.filter(c => c[0] === 'clone').length, 0);
+  assert.equal(cloneRateLimited.read().tasks[0].sourceStartIntent, null);
+  assert.equal(cloneRateLimited.read().logs[0].level, 'limit');
+});
+test('原实例开机未见 starting 就退回关机态时不擅自克隆，超 2 分钟提示核对', async () => {
+  const f = fixture([cloneTask()], {
+    instances: async () => [{ ...sourceRow(), status: 'shutdown_by_starting_error' }],
+    machineDetail: async () => ({ gpu_idle_num: 2 }),
+    machines: async () => [machine({ max_instance_disk_size: 100 * GB })]
+  });
+  await f.engine.tick();
+  assert.equal(f.calls.filter(c => c[0] === 'powerOn').length, 1);
+  f.advance(121000); await f.engine.tick();
+  assert.equal(f.calls.filter(c => c[0] === 'clone').length, 0);
+  assert.match(f.read().tasks[0].message, /已超 2 分钟/);
+});
+test('写动作明确拒绝时清除 lastAction 避免误冷却，结果不确定时保留', async () => {
+  let failPowerOn = new ApiError('库存不足', 'GpuUnavailable', false);
+  const f = fixture([existing('a')], {
+    instances: async () => [{ uuid: 'a', status: 'shutdown' }],
+    powerOn: async () => { if (failPowerOn) throw failPowerOn; }
+  });
+  await f.engine.tick();
+  assert.equal(f.read().tasks[0].lastAction, null);
+  failPowerOn = new ApiError('网络超时', 'Timeout', true);
+  f.advance(10000); await f.engine.tick();
+  assert.equal(f.read().tasks[0].lastAction?.type, 'on');
+});
+test('pushLog 截断上限为 200 条，空串扩容视作缺失，分页结构变更携带接口路径', async () => {
+  const s = fresh();
+  for (let i = 0; i < 205; i++) pushLog(s, 'info', `msg-${i}`, {}, i);
+  assert.equal(s.logs.length, 200);
+  assert.equal(s.logs[0].text, 'msg-204');
+  assert.throws(() => cloneSourceConfig({ ...sourceRow(), expand_data_disk_size: '' }, { ...sourceSnapshot(), expand_data_disk_size: '' },
+    [{ data_center: 'west', region_name: '西北', region_sign: 'west', visible: 'all', used_for: 'all' }]));
+  const badApi = new Api(() => ({ token: 't', account: 'a', appVersion: '1' }), async () => ({
+    ok: true, json: async () => ({ code: 'Success', data: {} })
+  }));
+  await assert.rejects(badApi.instances('a'), e => e.code === 'SchemaChanged' && e.path === '/api/v1/instance');
 });
